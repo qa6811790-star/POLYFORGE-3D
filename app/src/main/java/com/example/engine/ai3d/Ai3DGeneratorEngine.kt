@@ -455,17 +455,32 @@ object Ai3DGeneratorEngine {
   }
 
   private fun encodeImageToDataUri(context: Context, uri: Uri): String? = runCatching {
-    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
-    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@runCatching null
+    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+      GltfLoader.readStreamBounded(stream, maxBytes = 20L * 1024L * 1024L)
+    } ?: return@runCatching null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
     val maxDim = 1024
-    val scale = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
-    val resized = if (scale < 1f) {
-      Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
-    } else bmp
-    val baos = ByteArrayOutputStream()
-    resized.compress(Bitmap.CompressFormat.JPEG, 88, baos)
-    if (resized !== bmp) resized.recycle()
-    bmp.recycle()
-    "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDim) sample *= 2
+    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+      inSampleSize = sample
+    }) ?: return@runCatching null
+    try {
+      val scale = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
+      val resized = if (scale < 1f) {
+        Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
+      } else bmp
+      try {
+        val baos = ByteArrayOutputStream()
+        resized.compress(Bitmap.CompressFormat.JPEG, 88, baos)
+        "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+      } finally {
+        if (resized !== bmp) resized.recycle()
+      }
+    } finally {
+      bmp.recycle()
+    }
   }.getOrNull()
 }

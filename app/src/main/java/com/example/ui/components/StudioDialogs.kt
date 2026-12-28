@@ -34,6 +34,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -64,6 +65,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
+import com.example.engine.gltf.GltfImportProgress
+import com.example.engine.gltf.GltfLoader
 import com.example.engine.scene.CameraPreset
 import com.example.engine.scene.PrimitiveKind
 import com.example.engine.scene.ViewportSettings
@@ -84,6 +87,7 @@ fun AddMeshSheet(
   onDismiss: () -> Unit,
   onAddPrimitive: (PrimitiveKind) -> Unit,
   onImportModel: () -> Unit,
+  importEnabled: Boolean = true,
 ) {
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -158,6 +162,7 @@ fun AddMeshSheet(
           onDismiss()
           onImportModel()
         },
+        enabled = importEnabled,
         modifier = Modifier
           .fillMaxWidth()
           .height(48.dp)
@@ -462,10 +467,29 @@ fun ImportErrorDialog(
 }
 
 @Composable
-fun ImportingOverlay(modifier: Modifier = Modifier) {
+fun ImportingOverlay(
+  fileName: String? = null,
+  progress: GltfImportProgress? = null,
+  onCancel: (() -> Unit)? = null,
+  modifier: Modifier = Modifier,
+) {
+  val stageText = progress?.stage?.label ?: stringResource(R.string.label_loading_model)
+  val detailText = buildString {
+    if (!progress?.detail.isNullOrBlank()) append(progress?.detail)
+    if (progress != null && progress.totalBytes > 0L) {
+      if (isNotEmpty()) append(" • ")
+      append("${GltfLoader.formatMb(progress.bytesRead)} / ${GltfLoader.formatMb(progress.totalBytes)}")
+    } else if (progress != null && progress.bytesRead > 0L) {
+      if (isNotEmpty()) append(" • ")
+      append(GltfLoader.formatMb(progress.bytesRead))
+    }
+  }
+  val fraction = progress?.fraction
+
   Box(
     modifier = modifier
-      .background(Color(0x990D0F13)),
+      .background(Color(0xA60D0F13))
+      .clickable(enabled = true, onClick = {}),
     contentAlignment = Alignment.Center,
   ) {
     Surface(
@@ -473,9 +497,12 @@ fun ImportingOverlay(modifier: Modifier = Modifier) {
       color = StudioPanelSolid,
       border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorderBright),
       shadowElevation = 12.dp,
+      modifier = Modifier
+        .fillMaxWidth(0.84f)
+        .padding(horizontal = 16.dp),
     ) {
       Column(
-        modifier = Modifier.padding(horizontal = 28.dp, vertical = 22.dp),
+        modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
@@ -483,22 +510,68 @@ fun ImportingOverlay(modifier: Modifier = Modifier) {
           painter = painterResource(id = R.drawable.ic_polyforge_logo),
           contentDescription = "POLYFORGE logo",
           contentScale = ContentScale.Fit,
-          modifier = Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)),
+          modifier = Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)),
         )
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          CircularProgressIndicator(
+        Text(
+          text = stageText,
+          style = MaterialTheme.typography.titleMedium,
+          color = StudioTextPrimary,
+        )
+        if (!fileName.isNullOrBlank()) {
+          Text(
+            text = fileName,
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary,
+            maxLines = 1,
+          )
+        }
+        if (fraction != null) {
+          LinearProgressIndicator(
+            progress = { fraction },
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(6.dp)
+              .clip(RoundedCornerShape(3.dp))
+              .testTag("import_progress_bar"),
             color = StudioOrange,
-            strokeWidth = 3.dp,
-            modifier = Modifier.size(22.dp),
+            trackColor = StudioSurfaceElevated,
           )
           Text(
-            text = stringResource(R.string.label_loading_model),
-            style = MaterialTheme.typography.titleMedium,
-            color = StudioTextPrimary,
+            text = "${(fraction * 100f).toInt()}%",
+            style = StudioMonoStyle,
+            color = StudioOrange,
           )
+        } else {
+          LinearProgressIndicator(
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(6.dp)
+              .clip(RoundedCornerShape(3.dp))
+              .testTag("import_progress_bar"),
+            color = StudioOrange,
+            trackColor = StudioSurfaceElevated,
+          )
+        }
+        if (detailText.isNotBlank() && detailText != fileName) {
+          Text(
+            text = detailText,
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary,
+            maxLines = 2,
+          )
+        }
+        if (onCancel != null) {
+          OutlinedButton(
+            onClick = onCancel,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("cancel_import_button"),
+            shape = RoundedCornerShape(10.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorderBright),
+          ) {
+            Text("Cancel", color = StudioTextPrimary)
+          }
         }
       }
     }

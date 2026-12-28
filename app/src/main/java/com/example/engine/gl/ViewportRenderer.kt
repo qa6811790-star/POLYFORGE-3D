@@ -228,6 +228,15 @@ class ViewportRenderer(
   private val lightParamArr = FloatArray(16)
   private val lightAreaArr = FloatArray(8)
 
+  // Reusable staging buffers & temp matrix (avoid per-frame direct allocations)
+  private val invNormalTmp = FloatArray(16)
+  private var posStagingBuf: FloatBuffer? = null
+  private var normStagingBuf: FloatBuffer? = null
+  private var colStagingBuf: FloatBuffer? = null
+  private var sizeStagingBuf: FloatBuffer? = null
+  private var linePosStagingBuf: FloatBuffer? = null
+  private var lineColStagingBuf: FloatBuffer? = null
+
   // FPS tracking
   private var frameCount = 0
   private var lastFpsTimestamp = System.nanoTime()
@@ -385,14 +394,18 @@ class ViewportRenderer(
       }
     }
 
-    renderFrameInternal(
-      targetW = viewportWidth,
-      targetH = viewportHeight,
-      includeOverlays = true,
-      forceSceneCamera = settings.useSceneCamera,
-      jitterX = 0f,
-      jitterY = 0f,
-    )
+    try {
+      renderFrameInternal(
+        targetW = viewportWidth,
+        targetH = viewportHeight,
+        includeOverlays = true,
+        forceSceneCamera = settings.useSceneCamera,
+        jitterX = 0f,
+        jitterY = 0f,
+      )
+    } catch (t: Throwable) {
+      android.util.Log.e("ViewportRenderer", "Frame render error", t)
+    }
   }
 
   /**
@@ -604,10 +617,10 @@ class ViewportRenderer(
       GLES20.glEnable(GLES20.GL_CULL_FACE)
       GLES20.glCullFace(GLES20.GL_FRONT)
       for (entry in opaqueDrawList) {
-        val gpuMesh = getOrUploadMesh(entry.prim)
+        val gpuMesh = getOrUploadMesh(entry.prim) ?: continue
         Matrix.multiplyMM(mvpMat, 0, lightSpaceMat, 0, entry.world, 0)
         GLES20.glUniformMatrix4fv(sLightMvpLoc, 1, false, mvpMat, 0)
-        val pBuf = if (entry.overridePos != null) floatBuffer(entry.overridePos) else gpuMesh.posBuf
+        val pBuf = if (entry.overridePos != null) writePosStaging(entry.overridePos) else gpuMesh.posBuf
         pBuf.position(0)
         GLES20.glVertexAttribPointer(sPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
         if (gpuMesh.idxBufShort != null) {
@@ -687,7 +700,7 @@ class ViewportRenderer(
       }
 
       for (entry in entries) {
-        val gpuMesh = getOrUploadMesh(entry.prim)
+        val gpuMesh = getOrUploadMesh(entry.prim) ?: continue
         val mat = currentScene.materials[entry.prim.materialId] ?: defaultMaterial
 
         if (mat.doubleSided || currentSettings.shadingMode == ShadingMode.WIREFRAME || isBlend) {
@@ -733,8 +746,8 @@ class ViewportRenderer(
           GLES20.glUniform1f(mHasNormalMapLoc, 0f)
         }
 
-        val pBuf = if (entry.overridePos != null) floatBuffer(entry.overridePos) else gpuMesh.posBuf
-        val nBuf = if (entry.overrideNorm != null) floatBuffer(entry.overrideNorm) else gpuMesh.normBuf
+        val pBuf = if (entry.overridePos != null) writePosStaging(entry.overridePos) else gpuMesh.posBuf
+        val nBuf = if (entry.overrideNorm != null) writeNormStaging(entry.overrideNorm) else gpuMesh.normBuf
         pBuf.position(0)
         nBuf.position(0)
         gpuMesh.uvBuf.position(0)
@@ -836,9 +849,15 @@ class ViewportRenderer(
     }
     GLES20.glDepthMask(false)
     GLES20.glDisable(GLES20.GL_CULL_FACE)
-    val pb = floatBuffer(vfx.positions)
-    val cb = floatBuffer(vfx.colors)
-    val sb = floatBuffer(vfx.sizes)
+    if (vfx.count <= 0) {
+      GLES20.glDepthMask(true)
+      GLES20.glDisable(GLES20.GL_BLEND)
+      GLES20.glEnable(GLES20.GL_CULL_FACE)
+      return
+    }
+    val pb = writePosStaging(vfx.positions)
+    val cb = writeColStaging(vfx.colors)
+    val sb = writeSizeStaging(vfx.sizes)
     GLES20.glEnableVertexAttribArray(pPosLoc)
     GLES20.glEnableVertexAttribArray(pColLoc)
     GLES20.glEnableVertexAttribArray(pSizeLoc)
@@ -876,8 +895,8 @@ class ViewportRenderer(
     GLES20.glDisable(GLES20.GL_DEPTH_TEST)
     GLES20.glEnableVertexAttribArray(lPosLoc)
     GLES20.glEnableVertexAttribArray(lColorLoc)
-    GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(pos))
-    GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(col))
+    GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(pos))
+    GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(col))
     GLES20.glDrawArrays(GLES20.GL_LINES, 0, segs * 2)
     GLES20.glDisableVertexAttribArray(lPosLoc)
     GLES20.glDisableVertexAttribArray(lColorLoc)
@@ -963,6 +982,12 @@ class ViewportRenderer(
     if (texIds.isNotEmpty()) GLES20.glDeleteTextures(texIds.size, texIds, 0)
     textureCache.clear()
     meshCache.clear()
+    posStagingBuf = null
+    normStagingBuf = null
+    colStagingBuf = null
+    sizeStagingBuf = null
+    linePosStagingBuf = null
+    lineColStagingBuf = null
   }
 
   private fun drawSubObjectOverlay(prim: MeshPrimitive, world: FloatArray) {
@@ -988,8 +1013,8 @@ class ViewportRenderer(
           cols[i * 4 + 2] = if (sel) 0.14f else 1.0f
           cols[i * 4 + 3] = if (sel) 1.0f else 0.78f
         }
-        GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(prim.positions))
-        GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(cols))
+        GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(prim.positions))
+        GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(cols))
         GLES20.glDrawArrays(GLES20.GL_POINTS, 0, count)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
       }
@@ -1002,7 +1027,7 @@ class ViewportRenderer(
         for (e in edges) {
           val sel = e in selectedEdges
           val a = e.a * 3; val b = e.b * 3
-          if (a + 2 >= prim.positions.size || b + 2 >= prim.positions.size) continue
+          if (e.a < 0 || e.b < 0 || a + 2 >= prim.positions.size || b + 2 >= prim.positions.size) continue
           pos.add(prim.positions[a]); pos.add(prim.positions[a + 1]); pos.add(prim.positions[a + 2])
           pos.add(prim.positions[b]); pos.add(prim.positions[b + 1]); pos.add(prim.positions[b + 2])
           val r = if (sel) 1.0f else 0.55f
@@ -1013,8 +1038,8 @@ class ViewportRenderer(
         }
         if (pos.isNotEmpty()) {
           GLES20.glLineWidth(4.5f)
-          GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(pos.toFloatArray()))
-          GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(col.toFloatArray()))
+          GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(pos.toFloatArray()))
+          GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(col.toFloatArray()))
           GLES20.glDrawArrays(GLES20.GL_LINES, 0, pos.size / 3)
         }
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
@@ -1025,10 +1050,11 @@ class ViewportRenderer(
           val pos = ArrayList<Float>(selectedFaces.size * 9)
           val col = ArrayList<Float>(selectedFaces.size * 12)
           for (f in selectedFaces) {
-            if (f * 3 + 2 >= prim.indices.size) continue
+            if (f < 0 || f * 3 + 2 >= prim.indices.size) continue
             for (k in 0 until 3) {
-              val vi = prim.indices[f * 3 + k] * 3
-              if (vi + 2 < prim.positions.size) {
+              val rawIdx = prim.indices[f * 3 + k]
+              val vi = rawIdx * 3
+              if (rawIdx >= 0 && vi + 2 < prim.positions.size) {
                 pos.add(prim.positions[vi]); pos.add(prim.positions[vi + 1]); pos.add(prim.positions[vi + 2])
                 col.addAll(listOf(1.0f, 0.52f, 0.16f, 0.45f))
               }
@@ -1037,8 +1063,8 @@ class ViewportRenderer(
           if (pos.isNotEmpty()) {
             GLES20.glDisable(GLES20.GL_CULL_FACE)
             GLES20.glDepthFunc(GLES20.GL_LEQUAL)
-            GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(pos.toFloatArray()))
-            GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(col.toFloatArray()))
+            GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(pos.toFloatArray()))
+            GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(col.toFloatArray()))
             GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, pos.size / 3)
             GLES20.glDepthFunc(GLES20.GL_LESS)
             GLES20.glEnable(GLES20.GL_CULL_FACE)
@@ -1088,14 +1114,14 @@ class ViewportRenderer(
 
     if (linePos.isNotEmpty()) {
       GLES20.glLineWidth(3.5f)
-      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(linePos.toFloatArray()))
-      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(lineCol.toFloatArray()))
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(linePos.toFloatArray()))
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(lineCol.toFloatArray()))
       GLES20.glDrawArrays(GLES20.GL_LINES, 0, linePos.size / 3)
     }
     if (ptPos.isNotEmpty()) {
       GLES20.glUniform1f(lPointSizeLoc, 14f)
-      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(ptPos.toFloatArray()))
-      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(ptCol.toFloatArray()))
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(ptPos.toFloatArray()))
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(ptCol.toFloatArray()))
       GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptPos.size / 3)
     }
 
@@ -1211,78 +1237,110 @@ class ViewportRenderer(
     GLES20.glDisable(GLES20.GL_BLEND)
   }
 
-  private fun getOrUploadMesh(prim: MeshPrimitive): GpuMesh {
+  private fun getOrUploadMesh(prim: MeshPrimitive): GpuMesh? {
     meshCache[prim.id]?.let { return it }
+    if (prim.positions.isEmpty() || prim.indices.isEmpty() || prim.vertexCount <= 0) return null
+    val expectedNorm = prim.vertexCount * 3
+    val normArr = if (prim.normals.size >= expectedNorm) prim.normals else FloatArray(expectedNorm)
+    val uvArr = if (prim.uvs != null && prim.uvs.size >= prim.vertexCount * 2) prim.uvs else FloatArray(prim.vertexCount * 2)
 
-    val posBuf = floatBuffer(prim.positions)
-    val normBuf = floatBuffer(prim.normals)
-    val uvArr = prim.uvs ?: FloatArray(prim.vertexCount * 2)
-    val uvBuf = floatBuffer(uvArr)
-
-    val maxIndex = prim.indices.maxOrNull() ?: 0
-    val (shortBuf, intBuf) = if (maxIndex <= 65535) {
-      val s = ShortArray(prim.indices.size) { prim.indices[it].toShort() }
-      shortBuffer(s) to null
-    } else {
-      null to intBuffer(prim.indices)
+    val safeIndices = IntArray(prim.indices.size)
+    val maxValidVert = prim.vertexCount - 1
+    var maxIndex = 0
+    for (i in prim.indices.indices) {
+      val v = prim.indices[i].coerceIn(0, maxValidVert)
+      safeIndices[i] = v
+      if (v > maxIndex) maxIndex = v
     }
 
-    val maxWireTris = 4500
-    val wireLines = ArrayList<Float>()
-    val triCount = prim.indices.size / 3
-    val step = if (triCount > maxWireTris) (triCount / maxWireTris) else 1
-    var t = 0
-    while (t < triCount) {
-      val i0 = prim.indices[t * 3] * 3
-      val i1 = prim.indices[t * 3 + 1] * 3
-      val i2 = prim.indices[t * 3 + 2] * 3
-      if (i0 + 2 < prim.positions.size && i1 + 2 < prim.positions.size && i2 + 2 < prim.positions.size) {
-        val x0 = prim.positions[i0]; val y0 = prim.positions[i0 + 1]; val z0 = prim.positions[i0 + 2]
-        val x1 = prim.positions[i1]; val y1 = prim.positions[i1 + 1]; val z1 = prim.positions[i1 + 2]
-        val x2 = prim.positions[i2]; val y2 = prim.positions[i2 + 1]; val z2 = prim.positions[i2 + 2]
-        wireLines.add(x0); wireLines.add(y0); wireLines.add(z0); wireLines.add(x1); wireLines.add(y1); wireLines.add(z1)
-        wireLines.add(x1); wireLines.add(y1); wireLines.add(z1); wireLines.add(x2); wireLines.add(y2); wireLines.add(z2)
-        wireLines.add(x2); wireLines.add(y2); wireLines.add(z2); wireLines.add(x0); wireLines.add(y0); wireLines.add(z0)
+    return try {
+      val posBuf = floatBuffer(prim.positions)
+      val normBuf = floatBuffer(normArr)
+      val uvBuf = floatBuffer(uvArr)
+
+      val (shortBuf, intBuf) = if (maxIndex <= 65535) {
+        val s = ShortArray(safeIndices.size) { safeIndices[it].toShort() }
+        shortBuffer(s) to null
+      } else {
+        null to intBuffer(safeIndices)
       }
-      t += step
-    }
 
-    val mesh = GpuMesh(
-      posBuf = posBuf,
-      normBuf = normBuf,
-      uvBuf = uvBuf,
-      idxBufShort = shortBuf,
-      idxBufInt = intBuf,
-      indexCount = prim.indices.size,
-      wireBuf = floatBuffer(wireLines.toFloatArray()),
-      wireVertCount = wireLines.size / 3,
-    )
-    meshCache[prim.id] = mesh
-    return mesh
+      val maxWireTris = 4500
+      val wireLines = ArrayList<Float>()
+      val triCount = safeIndices.size / 3
+      val step = if (triCount > maxWireTris) (triCount / maxWireTris) else 1
+      var t = 0
+      while (t < triCount) {
+        val i0 = safeIndices[t * 3] * 3
+        val i1 = safeIndices[t * 3 + 1] * 3
+        val i2 = safeIndices[t * 3 + 2] * 3
+        if (i0 + 2 < prim.positions.size && i1 + 2 < prim.positions.size && i2 + 2 < prim.positions.size) {
+          val x0 = prim.positions[i0]; val y0 = prim.positions[i0 + 1]; val z0 = prim.positions[i0 + 2]
+          val x1 = prim.positions[i1]; val y1 = prim.positions[i1 + 1]; val z1 = prim.positions[i1 + 2]
+          val x2 = prim.positions[i2]; val y2 = prim.positions[i2 + 1]; val z2 = prim.positions[i2 + 2]
+          wireLines.add(x0); wireLines.add(y0); wireLines.add(z0); wireLines.add(x1); wireLines.add(y1); wireLines.add(z1)
+          wireLines.add(x1); wireLines.add(y1); wireLines.add(z1); wireLines.add(x2); wireLines.add(y2); wireLines.add(z2)
+          wireLines.add(x2); wireLines.add(y2); wireLines.add(z2); wireLines.add(x0); wireLines.add(y0); wireLines.add(z0)
+        }
+        t += step
+      }
+
+      val mesh = GpuMesh(
+        posBuf = posBuf,
+        normBuf = normBuf,
+        uvBuf = uvBuf,
+        idxBufShort = shortBuf,
+        idxBufInt = intBuf,
+        indexCount = safeIndices.size,
+        wireBuf = floatBuffer(wireLines.toFloatArray()),
+        wireVertCount = wireLines.size / 3,
+      )
+      meshCache[prim.id] = mesh
+      mesh
+    } catch (_: OutOfMemoryError) {
+      null
+    } catch (_: Exception) {
+      null
+    }
   }
 
-  private fun getOrUploadTexture(id: String, bitmap: Bitmap, version: Int): Int {
+  private fun getOrUploadTexture(id: String, bitmap: Bitmap, version: Int): Int? {
     val existing = textureCache[id]
     if (existing != null && existing.version == version) return existing.glId
+    if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return existing?.glId
 
-    val glId = if (existing != null) {
-      existing.glId
-    } else {
-      val ids = IntArray(1)
-      GLES20.glGenTextures(1, ids, 0)
-      ids[0]
+    return try {
+      val glId = if (existing != null) {
+        existing.glId
+      } else {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        if (ids[0] == 0) return null
+        ids[0]
+      }
+      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, glId)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_REPEAT)
+      GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_REPEAT)
+      val maxTex = maxTextureSize.coerceAtLeast(1024)
+      val uploadBmp = if (bitmap.width > maxTex || bitmap.height > maxTex) {
+        val scale = minOf(maxTex.toFloat() / bitmap.width, maxTex.toFloat() / bitmap.height)
+        Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt().coerceAtLeast(1), (bitmap.height * scale).toInt().coerceAtLeast(1), true)
+      } else bitmap
+      try {
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, uploadBmp, 0)
+        GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+      } finally {
+        if (uploadBmp !== bitmap) uploadBmp.recycle()
+      }
+      textureCache[id] = CachedTex(glId, version)
+      glId
+    } catch (_: OutOfMemoryError) {
+      null
+    } catch (_: Exception) {
+      null
     }
-    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, glId)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_REPEAT)
-    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_REPEAT)
-    if (!bitmap.isRecycled) {
-      GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-      GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
-    }
-    textureCache[id] = CachedTex(glId, version)
-    return glId
   }
 
   private fun pruneUnusedCaches(scene: SceneData) {
@@ -1356,6 +1414,7 @@ class ViewportRenderer(
     var bestDist = 52f
     for (v in 0 until prim.vertexCount) {
       val b = v * 3
+      if (b + 2 >= prim.positions.size) break
       val pt = Mat4.projectToScreen(
         Vec3(prim.positions[b], prim.positions[b + 1], prim.positions[b + 2]),
         mvp, viewportWidth.toFloat(), viewportHeight.toFloat(),
@@ -1378,6 +1437,7 @@ class ViewportRenderer(
     var bestDist = 42f
     for (e in prim.uniqueEdges()) {
       val a = e.a * 3; val b = e.b * 3
+      if (e.a < 0 || e.b < 0 || a + 2 >= prim.positions.size || b + 2 >= prim.positions.size) continue
       val p0 = Mat4.projectToScreen(Vec3(prim.positions[a], prim.positions[a + 1], prim.positions[a + 2]), mvp, viewportWidth.toFloat(), viewportHeight.toFloat()) ?: continue
       val p1 = Mat4.projectToScreen(Vec3(prim.positions[b], prim.positions[b + 1], prim.positions[b + 2]), mvp, viewportWidth.toFloat(), viewportHeight.toFloat()) ?: continue
       val d = pointToSegDist2D(screenX, screenY, p0.first, p0.second, p1.first, p1.second)
@@ -1406,10 +1466,11 @@ class ViewportRenderer(
     val world = sceneData.worldMatrix(sel.id)
     val invWorld = Mat4.invert(world) ?: return null
     val faceIdx = MeshEditor.pickTriangleFace(ray, prim, world) ?: return null
-    if (faceIdx * 3 + 2 >= prim.indices.size) return null
+    if (faceIdx < 0 || faceIdx * 3 + 2 >= prim.indices.size) return null
     val i0 = prim.indices[faceIdx * 3]
     val i1 = prim.indices[faceIdx * 3 + 1]
     val i2 = prim.indices[faceIdx * 3 + 2]
+    if (i0 < 0 || i1 < 0 || i2 < 0 || i0 * 3 + 2 >= prim.positions.size || i1 * 3 + 2 >= prim.positions.size || i2 * 3 + 2 >= prim.positions.size) return null
     val p0 = Vec3(prim.positions[i0 * 3], prim.positions[i0 * 3 + 1], prim.positions[i0 * 3 + 2])
     val p1 = Vec3(prim.positions[i1 * 3], prim.positions[i1 * 3 + 1], prim.positions[i1 * 3 + 2])
     val p2 = Vec3(prim.positions[i2 * 3], prim.positions[i2 * 3 + 1], prim.positions[i2 * 3 + 2])
@@ -1557,7 +1618,7 @@ class ViewportRenderer(
   }
 
   private fun computeNormalMatrix(model: FloatArray, out: FloatArray) {
-    val inv = FloatArray(16)
+    val inv = invNormalTmp
     if (Matrix.invertM(inv, 0, model, 0)) {
       out[0] = inv[0]; out[1] = inv[4]; out[2] = inv[8]
       out[3] = inv[1]; out[4] = inv[5]; out[5] = inv[9]
@@ -1576,6 +1637,26 @@ class ViewportRenderer(
     if (d < -180f) d += 360f
     return d
   }
+
+  private fun fillReusable(current: FloatBuffer?, arr: FloatArray): FloatBuffer {
+    val buf = if (current == null || current.capacity() < arr.size) {
+      val grow = maxOf(arr.size, if (current == null) 256 else current.capacity() * 2)
+      ByteBuffer.allocateDirect(grow * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    } else {
+      current
+    }
+    buf.clear()
+    buf.put(arr)
+    buf.position(0)
+    return buf
+  }
+
+  private fun writePosStaging(arr: FloatArray): FloatBuffer = fillReusable(posStagingBuf, arr).also { posStagingBuf = it }
+  private fun writeNormStaging(arr: FloatArray): FloatBuffer = fillReusable(normStagingBuf, arr).also { normStagingBuf = it }
+  private fun writeColStaging(arr: FloatArray): FloatBuffer = fillReusable(colStagingBuf, arr).also { colStagingBuf = it }
+  private fun writeSizeStaging(arr: FloatArray): FloatBuffer = fillReusable(sizeStagingBuf, arr).also { sizeStagingBuf = it }
+  private fun writeLinePosStaging(arr: FloatArray): FloatBuffer = fillReusable(linePosStagingBuf, arr).also { linePosStagingBuf = it }
+  private fun writeLineColStaging(arr: FloatArray): FloatBuffer = fillReusable(lineColStagingBuf, arr).also { lineColStagingBuf = it }
 
   private fun floatBuffer(arr: FloatArray): FloatBuffer =
     ByteBuffer.allocateDirect(arr.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(arr); position(0) }

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import com.example.engine.gltf.GltfLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -489,21 +490,36 @@ object AiConnectClient {
 
   /** Downscales & compresses a user-selected image via zero-permission Photo Picker for AI vision chats. */
   fun encodeImageUri(context: Context, uri: Uri, maxDim: Int = 1024): Result<ChatImageAttachment> = runCatching {
-    val raw = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-      ?: error("Unable to read image")
-    val scale = (maxDim.toFloat() / maxOf(raw.width, raw.height).coerceAtLeast(1)).coerceAtMost(1f)
-    val resized = if (scale < 1f) {
-      Bitmap.createScaledBitmap(raw, (raw.width * scale).toInt().coerceAtLeast(1), (raw.height * scale).toInt().coerceAtLeast(1), true)
-    } else raw
-    val baos = ByteArrayOutputStream()
-    resized.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-    if (resized !== raw) resized.recycle()
-    raw.recycle()
-    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-    ChatImageAttachment(
-      fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "image.jpg",
-      mimeType = "image/jpeg",
-      base64Data = b64,
-    )
+    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+      GltfLoader.readStreamBounded(stream, maxBytes = 20L * 1024L * 1024L)
+    } ?: error("Unable to read image")
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) error("Invalid or unsupported image format")
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDim) sample *= 2
+    val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+      inSampleSize = sample
+    }) ?: error("Unable to decode image")
+    try {
+      val scale = (maxDim.toFloat() / maxOf(raw.width, raw.height).coerceAtLeast(1)).coerceAtMost(1f)
+      val resized = if (scale < 1f) {
+        Bitmap.createScaledBitmap(raw, (raw.width * scale).toInt().coerceAtLeast(1), (raw.height * scale).toInt().coerceAtLeast(1), true)
+      } else raw
+      try {
+        val baos = ByteArrayOutputStream()
+        resized.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        ChatImageAttachment(
+          fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "image.jpg",
+          mimeType = "image/jpeg",
+          base64Data = b64,
+        )
+      } finally {
+        if (resized !== raw) resized.recycle()
+      }
+    } finally {
+      raw.recycle()
+    }
   }
 }

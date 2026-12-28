@@ -205,6 +205,7 @@ fun RightInspectorPanel(
   onAssignToCollection: (objectId: String, collectionId: String) -> Unit = { _, _ -> },
   onToggleCollectionVisibility: (String) -> Unit = {},
   onToggleCollectionLock: (String) -> Unit = {},
+  importEnabled: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
   var renameTarget by remember { mutableStateOf<SceneObject?>(null) }
@@ -267,6 +268,7 @@ fun RightInspectorPanel(
           onCombine = onCombine,
           onSeparate = onSeparate,
           onImportModel = onImportModel,
+          importEnabled = importEnabled,
           modifier = Modifier.weight(1f),
         )
 
@@ -472,6 +474,7 @@ private fun OutlinerTab(
   onCombine: () -> Unit,
   onSeparate: () -> Unit,
   onImportModel: () -> Unit,
+  importEnabled: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
   var filterType by remember { mutableStateOf<ObjectType?>(null) }
@@ -684,6 +687,7 @@ private fun OutlinerTab(
       }
       Button(
         onClick = onImportModel,
+        enabled = importEnabled,
         modifier = Modifier.fillMaxWidth().height(42.dp).testTag("outliner_import_button"),
         shape = RoundedCornerShape(10.dp),
         colors = ButtonDefaults.buttonColors(containerColor = StudioOrange, contentColor = Color(0xFF14161A)),

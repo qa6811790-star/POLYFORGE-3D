@@ -397,15 +397,25 @@ data class SceneData(
   fun cameras(): List<SceneObject> = objects.filter { it.type == ObjectType.CAMERA }
   fun lights(): List<SceneObject> = objects.filter { it.type == ObjectType.LIGHT }
 
-  fun worldMatrix(objectId: String, cache: MutableMap<String, FloatArray> = mutableMapOf()): FloatArray {
+  fun worldMatrix(
+    objectId: String,
+    cache: MutableMap<String, FloatArray> = mutableMapOf(),
+    visiting: MutableSet<String> = mutableSetOf(),
+    depth: Int = 0,
+  ): FloatArray {
     cache[objectId]?.let { return it }
-    val obj = findObject(objectId) ?: return Mat4.identity()
+    if (depth > 128 || !visiting.add(objectId)) return Mat4.identity()
+    val obj = findObject(objectId) ?: run {
+      visiting.remove(objectId)
+      return Mat4.identity()
+    }
     val local = obj.transform.toMatrix()
     val world = if (obj.parentId != null && findObject(obj.parentId) != null) {
-      Mat4.multiply(worldMatrix(obj.parentId, cache), local)
+      Mat4.multiply(worldMatrix(obj.parentId, cache, visiting, depth + 1), local)
     } else {
       local
     }
+    visiting.remove(objectId)
     cache[objectId] = world
     return world
   }

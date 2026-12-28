@@ -474,9 +474,13 @@ object MeshEditor {
       Mat4.multiply(meshWorldInv, Mat4.multiply(jWorld, invBind))
     }
 
+    val vCount = prim.vertexCount
+    if (vCount <= 0) return null
+    if (prim.positions.size < vCount * 3 || prim.normals.size < vCount * 3) return null
+    if (jIdx.size < vCount * 4 || jWgt.size < vCount * 4) return null
+
     val outPos = FloatArray(prim.positions.size)
     val outNorm = FloatArray(prim.normals.size)
-    val vCount = prim.vertexCount
 
     for (v in 0 until vCount) {
       val b3 = v * 3

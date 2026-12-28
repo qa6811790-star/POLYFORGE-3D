@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.engine.gl.ViewportSurface
+import com.example.engine.gltf.GltfLoader
 import com.example.engine.scene.GizmoAxis
 import com.example.engine.scene.SelectionMode
 import com.example.ui.components.AddMeshSheet
@@ -205,7 +206,11 @@ fun StudioScreen(
     }
   }
 
-  val launchModelPicker: () -> Unit = { openModelLauncher.launch(arrayOf("*/*")) }
+  val launchModelPicker: () -> Unit = {
+    if (!state.isImporting) {
+      openModelLauncher.launch(GltfLoader.SUPPORTED_MIME_TYPES)
+    }
+  }
 
   BackHandler(enabled = state.isInspectorOpen) {
     viewModel.toggleInspector(open = false)
@@ -242,6 +247,7 @@ fun StudioScreen(
         onOpenNodeEditor = { viewModel.openNodeEditor() },
         onToggleInspector = { viewModel.toggleInspector() },
         onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+        importEnabled = !state.isImporting,
       )
 
       StudioWorkspaceBar(
@@ -470,7 +476,12 @@ fun StudioScreen(
     }
 
     if (state.isImporting) {
-      ImportingOverlay(modifier = Modifier.fillMaxSize())
+      ImportingOverlay(
+        fileName = state.importFileName,
+        progress = state.importProgress,
+        onCancel = { viewModel.cancelModelImport() },
+        modifier = Modifier.fillMaxSize(),
+      )
     }
   }
 
@@ -480,6 +491,7 @@ fun StudioScreen(
       onDismiss = { viewModel.setShowAddMeshSheet(false) },
       onAddPrimitive = { viewModel.addPrimitive(it) },
       onImportModel = launchModelPicker,
+      importEnabled = !state.isImporting,
     )
   }
 
@@ -600,7 +612,7 @@ fun StudioScreen(
       onDismiss = { viewModel.closeAssetLibrary() },
       onImportModelToLibrary = { cat ->
         pendingAssetCategory.value = cat
-        assetModelPicker.launch(arrayOf("*/*"))
+        assetModelPicker.launch(GltfLoader.SUPPORTED_MIME_TYPES)
       },
       onAddAssetToScene = { viewModel.addAssetToActiveScene(context, it) },
       onToggleFavorite = { viewModel.toggleAssetFavorite(context, it) },
@@ -873,6 +885,7 @@ private fun InspectorHost(
     onAssignToCollection = { oid, cid -> viewModel.assignObjectToCollection(oid, cid) },
     onToggleCollectionVisibility = { viewModel.toggleCollectionVisibility(it) },
     onToggleCollectionLock = { viewModel.toggleCollectionLock(it) },
+    importEnabled = !state.isImporting,
     modifier = modifier,
   )
 }

@@ -75,6 +75,7 @@ fun TopStudioBar(
   onOpenNodeEditor: () -> Unit = {},
   onToggleInspector: () -> Unit,
   onOpenSettings: () -> Unit,
+  importEnabled: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
   Surface(
@@ -169,20 +170,21 @@ fun TopStudioBar(
         // Import GLB/GLTF quick action
         IconButton(
           onClick = onImport,
+          enabled = importEnabled,
           modifier = Modifier.testTag("top_import_button"),
         ) {
           Box(
             modifier = Modifier
               .size(32.dp)
               .clip(RoundedCornerShape(8.dp))
-              .background(StudioOrangeDim)
-              .border(1.dp, StudioOrange.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
+              .background(if (importEnabled) StudioOrangeDim else StudioSurface)
+              .border(1.dp, if (importEnabled) StudioOrange.copy(alpha = 0.5f) else StudioBorder, RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center,
           ) {
             Icon(
               imageVector = Icons.Rounded.FileOpen,
               contentDescription = stringResource(R.string.action_import_model),
-              tint = StudioOrange,
+              tint = if (importEnabled) StudioOrange else StudioTextMuted,
               modifier = Modifier.size(17.dp),
             )
           }

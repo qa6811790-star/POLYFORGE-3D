@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.engine.gltf.GltfImportProgress
 import com.example.engine.gltf.GltfImportResult
 import com.example.engine.gltf.GltfLoader
 import com.example.engine.math.AABB
@@ -167,6 +168,8 @@ data class StudioUiState(
   val activeClipId: String? = null,
   val renderFps: Int = 60,
   val isImporting: Boolean = false,
+  val importFileName: String? = null,
+  val importProgress: GltfImportProgress? = null,
   val statusBanner: String? = null,
   val errorDialogMessage: String? = null,
   val showSettingsSheet: Boolean = false,
@@ -271,6 +274,8 @@ class StudioViewModel : ViewModel() {
   private var renderJob: Job? = null
   private var exportJob: Job? = null
   private var simLoopJob: Job? = null
+  private var importJob: Job? = null
+  private val importCancelled = AtomicBoolean(false)
   private val renderCancelled = AtomicBoolean(false)
   private val exportCancelled = AtomicBoolean(false)
   private val physicsWorldEngine = PhysicsWorld()
@@ -647,9 +652,11 @@ class StudioViewModel : ViewModel() {
       val bitmap = withContext(Dispatchers.IO) {
         try {
           appCtx.contentResolver.openInputStream(uri)?.use { stream ->
-            val bytes = stream.readBytes()
+            val maxTexBytes = 20L * 1024L * 1024L
+            val bytes = GltfLoader.readStreamBounded(stream, maxBytes = maxTexBytes)
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@use null
             var sample = 1
             while (max(bounds.outWidth, bounds.outHeight) / sample > 1024) sample *= 2
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
@@ -657,12 +664,14 @@ class StudioViewModel : ViewModel() {
               inPreferredConfig = Bitmap.Config.ARGB_8888
             })
           }
+        } catch (_: OutOfMemoryError) {
+          null
         } catch (_: Exception) {
           null
         }
       }
       if (bitmap == null) {
-        showStatus("Failed to load texture image")
+        showStatus("Failed to load texture image (unsupported, corrupted, or too large)")
         return@launch
       }
       val cur = _uiState.value.sceneData
@@ -992,53 +1001,141 @@ class StudioViewModel : ViewModel() {
   }
 
   // Real GLB / GLTF import preserving skins, bones, materials, normal maps & animations
-  fun importModel(context: Context, uri: Uri) {
+  fun importModel(context: Context, uri: Uri, safDirectoryTreeUri: Uri? = null) {
+    if (_uiState.value.isImporting || importJob?.isActive == true) {
+      showStatus("A model import is already in progress")
+      return
+    }
     val appCtx = context.applicationContext
-    _uiState.update { it.copy(isImporting = true, errorDialogMessage = null) }
-    viewModelScope.launch {
-      val result = withContext(Dispatchers.IO) { GltfLoader.loadFromUri(appCtx, uri) }
-      when (result) {
-        is GltfImportResult.Error -> _uiState.update { it.copy(isImporting = false, errorDialogMessage = result.message) }
-        is GltfImportResult.Success -> {
-          val cur = _uiState.value.sceneData
-          pushUndoSnapshot(cur)
-          val nextScene = cur.copy(
-            objects = cur.objects + result.objects,
-            materials = cur.materials + result.materials,
-            textures = cur.textures + result.textures,
-            animations = cur.animations + result.animations,
-            skins = cur.skins + result.skins,
+    val displayName = try {
+      GltfLoader.queryDisplayName(appCtx, uri)
+    } catch (_: Exception) {
+      "model"
+    }
+    importCancelled.set(false)
+    _uiState.update {
+      it.copy(
+        isImporting = true,
+        importFileName = displayName,
+        importProgress = GltfImportProgress(
+          stage = com.example.engine.gltf.GltfImportStage.READING,
+          detail = displayName,
+        ),
+        errorDialogMessage = null,
+      )
+    }
+    importJob = viewModelScope.launch {
+      try {
+        val result = withContext(Dispatchers.IO) {
+          GltfLoader.loadFromUri(
+            context = appCtx,
+            uri = uri,
+            safDirectoryTreeUri = safDirectoryTreeUri,
+            isCancelled = { importCancelled.get() || !isActive },
+            onProgress = { progress ->
+              if (!importCancelled.get()) {
+                _uiState.update { cur ->
+                  if (cur.isImporting) cur.copy(importProgress = progress) else cur
+                }
+              }
+            },
           )
-          val firstClip = result.animations.firstOrNull()
-          val nextEnd = if (firstClip != null) max(30, (firstClip.durationSec * _uiState.value.timelineFps).roundToInt()) else _uiState.value.endFrame
-
-          _uiState.update {
-            it.copy(
-              isImporting = false,
-              sceneData = nextScene,
-              selectedObjectId = result.rootObjectId,
-              selectedObjectIds = setOf(result.rootObjectId),
-              activeMaterialId = result.materials.keys.firstOrNull() ?: it.activeMaterialId,
-              isInspectorOpen = true,
-              inspectorTab = if (result.animations.isNotEmpty() || result.skins.isNotEmpty()) InspectorTab.ANIMATION else InspectorTab.OUTLINER,
-              activeClipId = firstClip?.id ?: it.activeClipId,
-              startFrame = 0,
-              endFrame = nextEnd,
-              isTimelineOpen = if (firstClip != null) true else it.isTimelineOpen,
+        }
+        if (importCancelled.get() || !isActive) {
+          if (result is GltfImportResult.Success) {
+            result.textures.values.forEach { tex ->
+              try {
+                if (!tex.bitmap.isRecycled) tex.bitmap.recycle()
+              } catch (_: Exception) {}
+            }
+          }
+          showStatus("Model import cancelled")
+          return@launch
+        }
+        when (result) {
+          is GltfImportResult.Error -> {
+            _uiState.update { it.copy(errorDialogMessage = result.message) }
+          }
+          is GltfImportResult.Success -> {
+            val cur = _uiState.value.sceneData
+            val nextScene = cur.copy(
+              objects = cur.objects + result.objects,
+              materials = cur.materials + result.materials,
+              textures = cur.textures + result.textures,
+              animations = cur.animations + result.animations,
+              skins = cur.skins + result.skins,
             )
+            pushUndoSnapshot(cur)
+            val firstClip = result.animations.firstOrNull()
+            val nextEnd = if (firstClip != null) {
+              max(30, (firstClip.durationSec * _uiState.value.timelineFps).roundToInt())
+            } else {
+              _uiState.value.endFrame
+            }
+            _uiState.update {
+              it.copy(
+                sceneData = nextScene,
+                selectedObjectId = result.rootObjectId,
+                selectedObjectIds = setOf(result.rootObjectId),
+                activeMaterialId = result.materials.keys.firstOrNull() ?: it.activeMaterialId,
+                isInspectorOpen = true,
+                inspectorTab = if (result.animations.isNotEmpty() || result.skins.isNotEmpty()) {
+                  InspectorTab.ANIMATION
+                } else {
+                  InspectorTab.OUTLINER
+                },
+                activeClipId = firstClip?.id ?: it.activeClipId,
+                startFrame = 0,
+                endFrame = nextEnd,
+                isTimelineOpen = if (firstClip != null) true else it.isTimelineOpen,
+              )
+            }
+            if (_uiState.value.settings.autoFrameImports && result.worldBounds.isValid) {
+              frameBounds(result.worldBounds)
+            }
+            val msg = buildString {
+              append("Imported ${result.fileName} (${result.triangleCount} tris")
+              if (result.textureCount > 0) append(", ${result.textureCount} tex")
+              if (result.skins.isNotEmpty()) append(", rigged")
+              if (result.animations.isNotEmpty()) append(", ${result.animations.size} anim")
+              append(")")
+              if (!result.warning.isNullOrBlank()) append(" • ${result.warning}")
+            }
+            showStatus(msg)
           }
-          if (_uiState.value.settings.autoFrameImports && result.worldBounds.isValid) frameBounds(result.worldBounds)
-          val msg = buildString {
-            append("Imported ${result.fileName} (${result.triangleCount} tris")
-            if (result.textureCount > 0) append(", ${result.textureCount} tex")
-            if (result.skins.isNotEmpty()) append(", rigged")
-            if (result.animations.isNotEmpty()) append(", ${result.animations.size} anim")
-            append(")")
-          }
-          showStatus(msg)
+        }
+      } catch (_: CancellationException) {
+        showStatus("Model import cancelled")
+      } catch (_: OutOfMemoryError) {
+        System.gc()
+        _uiState.update {
+          it.copy(
+            errorDialogMessage = "Not enough memory to import \"$displayName\". Try a smaller model or lower-resolution textures.",
+          )
+        }
+      } catch (t: Throwable) {
+        _uiState.update {
+          it.copy(
+            errorDialogMessage = "Could not import \"$displayName\": ${t.message ?: t.javaClass.simpleName}",
+          )
+        }
+      } finally {
+        importJob = null
+        _uiState.update {
+          it.copy(
+            isImporting = false,
+            importFileName = null,
+            importProgress = null,
+          )
         }
       }
     }
+  }
+
+  fun cancelModelImport() {
+    if (!_uiState.value.isImporting && importJob?.isActive != true) return
+    importCancelled.set(true)
+    importJob?.cancel()
   }
 
   // STEP 6: Character Animation, Keyframes, FPS, Speed, Start/End Frame
@@ -2294,13 +2391,20 @@ class StudioViewModel : ViewModel() {
   fun importModelIntoAssetLibrary(context: Context, uri: Uri, category: AssetCategory) {
     val appCtx = context.applicationContext
     viewModelScope.launch {
-      val res = withContext(Dispatchers.IO) { AssetLibraryEngine.importModelUriIntoLibrary(appCtx, uri, category) }
-      res.onSuccess { entry ->
-        val next = withContext(Dispatchers.IO) { AssetLibraryEngine.loadCatalog(appCtx) }
-        _uiState.update { it.copy(assetEntries = next) }
-        showStatus("Saved '${entry.name}' to Asset Library")
-      }.onFailure { err ->
-        _uiState.update { it.copy(errorDialogMessage = "Asset import failed: ${err.message}") }
+      try {
+        val res = withContext(Dispatchers.IO) { AssetLibraryEngine.importModelUriIntoLibrary(appCtx, uri, category) }
+        res.onSuccess { entry ->
+          val next = withContext(Dispatchers.IO) { AssetLibraryEngine.loadCatalog(appCtx) }
+          _uiState.update { it.copy(assetEntries = next) }
+          showStatus("Saved '${entry.name}' to Asset Library")
+        }.onFailure { err ->
+          _uiState.update { it.copy(errorDialogMessage = "Asset import failed: ${err.message}") }
+        }
+      } catch (_: OutOfMemoryError) {
+        System.gc()
+        _uiState.update { it.copy(errorDialogMessage = "Not enough memory to import asset into library.") }
+      } catch (t: Throwable) {
+        _uiState.update { it.copy(errorDialogMessage = "Asset import failed: ${t.message ?: t.javaClass.simpleName}") }
       }
     }
   }
@@ -2308,24 +2412,35 @@ class StudioViewModel : ViewModel() {
   fun addAssetToActiveScene(context: Context, entry: AssetEntry) {
     val appCtx = context.applicationContext
     viewModelScope.launch {
-      val cur = _uiState.value
-      pushUndoSnapshot(cur.sceneData)
-      val (nextScene, newId) = withContext(Dispatchers.IO) {
-        AssetLibraryEngine.instantiateIntoScene(appCtx, entry, cur.sceneData, cur.selectedObjectId)
+      try {
+        val cur = _uiState.value
+        val (nextScene, newId) = withContext(Dispatchers.IO) {
+          AssetLibraryEngine.instantiateIntoScene(appCtx, entry, cur.sceneData, cur.selectedObjectId)
+        }
+        if (newId == null) {
+          _uiState.update { it.copy(errorDialogMessage = "Failed to add '${entry.name}' to the scene. The cached file may be corrupted or missing.") }
+          return@launch
+        }
+        pushUndoSnapshot(cur.sceneData)
+        val updatedEntries = withContext(Dispatchers.IO) {
+          AssetLibraryEngine.markUsed(appCtx, entry.id, cur.assetEntries)
+        }
+        _uiState.update {
+          it.copy(
+            sceneData = nextScene,
+            selectedObjectId = newId,
+            selectedObjectIds = setOf(newId),
+            assetEntries = updatedEntries,
+            showAssetLibrary = false,
+          )
+        }
+        showStatus("Added '${entry.name}' to scene")
+      } catch (_: OutOfMemoryError) {
+        System.gc()
+        _uiState.update { it.copy(errorDialogMessage = "Not enough memory to add '${entry.name}' to the scene.") }
+      } catch (t: Throwable) {
+        _uiState.update { it.copy(errorDialogMessage = "Could not add '${entry.name}': ${t.message ?: t.javaClass.simpleName}") }
       }
-      val updatedEntries = withContext(Dispatchers.IO) {
-        AssetLibraryEngine.markUsed(appCtx, entry.id, cur.assetEntries)
-      }
-      _uiState.update {
-        it.copy(
-          sceneData = nextScene,
-          selectedObjectId = newId ?: it.selectedObjectId,
-          selectedObjectIds = setOfNotNull(newId ?: it.selectedObjectId),
-          assetEntries = updatedEntries,
-          showAssetLibrary = false,
-        )
-      }
-      showStatus("Added '${entry.name}' to scene")
     }
   }
 
@@ -3323,6 +3438,8 @@ class StudioViewModel : ViewModel() {
     playbackJob?.cancel()
     statusJob?.cancel()
     simLoopJob?.cancel()
+    importCancelled.set(true)
+    importJob?.cancel()
     seqPlaybackJob?.cancel()
     seqExportCancelled.set(true)
     seqExportJob?.cancel()

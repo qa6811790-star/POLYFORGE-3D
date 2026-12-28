@@ -186,15 +186,28 @@ object AssetLibraryEngine {
 
   fun importModelUriIntoLibrary(context: Context, uri: Uri, category: AssetCategory = AssetCategory.PROP): Result<AssetEntry> = runCatching {
     val name = com.example.engine.video.VideoSequenceEngine.queryFileName(context, uri) ?: "model.glb"
-    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("Unable to read model file")
+    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+      GltfLoader.readStreamBounded(stream, maxBytes = GltfLoader.DEFAULT_MAX_IMPORT_BYTES)
+    } ?: error("Unable to read model file")
     importModelBytesIntoLibrary(context, bytes, name, category).getOrThrow()
   }
 
   fun loadThumbnail(context: Context, entry: AssetEntry): Bitmap? {
     val name = entry.thumbnailFileName ?: return null
     val f = File(libraryDir(context), name)
-    if (!f.exists()) return null
-    return BitmapFactory.decodeFile(f.absolutePath)
+    if (!f.exists() || f.length() <= 0L || f.length() > 8L * 1024L * 1024L) return null
+    return try {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(f.absolutePath, bounds)
+      if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+      var sample = 1
+      while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 512) sample *= 2
+      BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+    } catch (_: OutOfMemoryError) {
+      null
+    } catch (_: Exception) {
+      null
+    }
   }
 
   fun deleteAsset(context: Context, entryId: String, current: List<AssetEntry>): List<AssetEntry> {
@@ -238,8 +251,13 @@ object AssetLibraryEngine {
   ): Pair<SceneData, String?> {
     if (entry.fileName != null) {
       val f = File(libraryDir(context), entry.fileName)
-      if (f.exists()) {
-        val loaded = GltfLoader.loadFromBytes(f.readBytes(), entry.fileName)
+      if (f.exists() && f.length() in 1L..GltfLoader.DEFAULT_MAX_IMPORT_BYTES) {
+        val bytes = try {
+          f.inputStream().use { GltfLoader.readStreamBounded(it, GltfLoader.DEFAULT_MAX_IMPORT_BYTES, f.length()) }
+        } catch (_: Throwable) {
+          null
+        }
+        val loaded = bytes?.let { GltfLoader.loadFromBytes(it, entry.fileName) }
         if (loaded is GltfImportResult.Success) {
           val offsetScene = scene.copy(
             objects = scene.objects + loaded.objects,
@@ -250,6 +268,9 @@ object AssetLibraryEngine {
           )
           return offsetScene to loaded.rootObjectId
         }
+      }
+      if (entry.fileName.lowercase().let { it.endsWith(".glb") || it.endsWith(".gltf") }) {
+        return scene to null
       }
     }
 
@@ -455,7 +476,8 @@ object AssetLibraryEngine {
     val baseG = Color.green(baseColorHex)
     val baseB = Color.blue(baseColorHex)
 
-    fun proj(vi: Int): FloatArray {
+    fun proj(vi: Int): FloatArray? {
+      if (vi < 0 || vi * 3 + 2 >= pos.size) return null
       val x = pos[vi * 3] - center.x
       val y = pos[vi * 3 + 1] - center.y
       val z = pos[vi * 3 + 2] - center.z
@@ -471,6 +493,10 @@ object AssetLibraryEngine {
       val p0 = proj(idx[t])
       val p1 = proj(idx[t + 1])
       val p2 = proj(idx[t + 2])
+      if (p0 == null || p1 == null || p2 == null) {
+        t += 3 * step
+        continue
+      }
       val ux = p1[3] - p0[3]; val uy = p1[4] - p0[4]; val uz = p1[2] - p0[2]
       val vx = p2[3] - p0[3]; val vy = p2[4] - p0[4]; val vz = p2[2] - p0[2]
       val nx = uy * vz - uz * vy

@@ -426,9 +426,24 @@ object SceneManager {
       texObj.keys().forEach { k ->
         val to = texObj.getJSONObject(k)
         val b64 = to.optString("png")
-        if (b64.isNotBlank()) {
-          val bytes = Base64.decode(b64, Base64.NO_WRAP)
-          val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        if (b64.isNotBlank() && b64.length <= 24 * 1024 * 1024) {
+          val bmp = try {
+            val bytes = Base64.decode(b64, Base64.NO_WRAP)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth > 0 && bounds.outHeight > 0 && bounds.outWidth.toLong() * bounds.outHeight.toLong() <= 64_000_000L) {
+              var sample = 1
+              while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1024) sample *= 2
+              BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+              })
+            } else null
+          } catch (_: OutOfMemoryError) {
+            null
+          } catch (_: Exception) {
+            null
+          }
           if (bmp != null) {
             textures[k] = TextureAsset(id = to.getString("id"), name = to.optString("name", "Texture"), bitmap = bmp)
           }

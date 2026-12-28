@@ -507,6 +507,11 @@ class StudioTextureView(
       } catch (t: Throwable) {
         Log.e("StudioTextureView", "Render loop error", t)
       } finally {
+        try {
+          (renderer as? ViewportRenderer)?.releaseResources()
+        } catch (_: Throwable) {
+          // ignore cleanup failure during teardown
+        }
         releaseEgl()
       }
     }
