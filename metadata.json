@@ -1,0 +1,6 @@
+{
+  "name": "POLYFORGE",
+  "description": "POLYFORGE — CREATE. ANIMATE. RENDER. Mobile 3D studio with OpenGL ES viewport, modeling, sculpting, rigging, physics, VFX, node editor, video sequence editor, asset library, compositing, scene management, and cloud AI 3D generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

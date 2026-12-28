@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Scaled cleanly into the 66dp adaptive icon safe zone, optically centered -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.72"
+        android:scaleY="0.72"
+        android:translateY="0.7">
+
+        <!-- TOP FACE -->
+        <path
+            android:fillColor="#00FFFF"
+            android:pathData="M54.00,51.23 L80.40,35.99 L69.60,29.75 L43.20,44.99 Z" />
+        <path
+            android:fillColor="#00FFFF"
+            android:pathData="M38.40,42.22 L64.80,26.98 L54.00,20.75 L27.60,35.99 Z" />
+
+        <!-- LEFT FACE -->
+        <path
+            android:fillColor="#00FFFF"
+            android:pathData="M51.60,55.39 L25.20,40.14 L25.20,52.61 L51.60,67.86 Z" />
+        <path
+            android:fillColor="#00FFFF"
+            android:pathData="M51.60,73.40 L25.20,58.16 L25.20,70.63 L51.60,85.87 Z" />
+
+        <!-- RIGHT FACE -->
+        <path
+            android:fillColor="#00FFFF"
+            android:pathData="M56.40,55.39 L56.40,85.87 L67.20,79.64 L67.20,49.15 Z" />
+        <path
+            android:fillColor="#00FFFF"
+            android:pathData="M72.00,46.38 L72.00,76.87 L82.80,70.63 L82.80,40.14 Z" />
+    </group>
+</vector>

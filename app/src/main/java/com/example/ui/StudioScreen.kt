@@ -1,0 +1,950 @@
+package com.example.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.core.content.ContextCompat
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.engine.gl.ViewportSurface
+import com.example.engine.scene.GizmoAxis
+import com.example.engine.scene.SelectionMode
+import com.example.ui.components.AddMeshSheet
+import com.example.ui.components.BottomTimelinePanel
+import com.example.ui.components.ImportErrorDialog
+import com.example.ui.components.ImportingOverlay
+import com.example.engine.physics.PhysicsBodySettings
+import com.example.ui.components.LeftToolsBar
+import com.example.ui.components.NodeEditorSheet
+import com.example.ui.components.OrientationAxisGizmo
+import com.example.ui.components.RenameTextDialog
+import com.example.ui.components.RenderExportSheet
+import com.example.ui.components.RightInspectorPanel
+import com.example.engine.assets.AssetCategory
+import com.example.engine.video.MediaTrackType
+import com.example.ui.components.Ai3DGeneratorSheet
+import com.example.ui.components.AssetLibrarySheet
+import com.example.ui.components.CompositorSheet
+import com.example.ui.components.SceneManagerSheet
+import com.example.ui.components.StudioWorkspaceBar
+import com.example.ui.components.VideoSequenceEditorSheet
+import com.example.ui.components.ShadingModeSwitcher
+import com.example.ui.components.StatusToastBanner
+import com.example.ui.components.StudioSettingsSheet
+import com.example.ui.components.TexturePaintDialog
+import com.example.ui.components.TopStudioBar
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.ui.components.AiConnectHubSheet
+import com.example.ui.components.MotionCaptureSheet
+import com.example.ui.components.ProjectRecoverySheet
+import com.example.ui.components.RecoveryPromptDialog
+import com.example.ui.components.ViewportStatsOverlay
+import com.example.ui.viewmodel.AiConnectViewModel
+import com.example.ui.theme.AxisBlue
+import com.example.ui.theme.AxisGreen
+import com.example.ui.theme.AxisRed
+import com.example.ui.theme.StudioBgDeep
+import com.example.ui.theme.StudioBorder
+import com.example.ui.theme.StudioGold
+import com.example.ui.theme.StudioMonoStyle
+import com.example.ui.theme.StudioOrange
+import com.example.ui.theme.StudioOrangeDim
+import com.example.ui.theme.StudioPanel
+import com.example.ui.theme.StudioTextSecondary
+import com.example.ui.viewmodel.StudioViewModel
+
+@Composable
+fun StudioScreen(
+  viewModel: StudioViewModel = viewModel(),
+  aiConnectViewModel: AiConnectViewModel = viewModel(),
+) {
+  val context = LocalContext.current
+  val state by viewModel.uiState.collectAsStateWithLifecycle()
+  val aiHubState by aiConnectViewModel.uiState.collectAsStateWithLifecycle()
+
+  val aiHubImagePicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) aiConnectViewModel.attachImageUri(context, uri)
+  }
+
+  // Android SAF document picker for .glb / .gltf models
+  val openModelLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) viewModel.importModel(context, uri)
+  }
+
+  // Zero-permission Android Photo Picker for Base Color textures & Normal Maps
+  val baseTexturePicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) viewModel.importTextureForMaterial(context, uri, isNormalMap = false)
+  }
+  val normalMapPicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) viewModel.importTextureForMaterial(context, uri, isNormalMap = true)
+  }
+  val audioTrackPicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) viewModel.setExportAudioTrack(context, uri)
+  }
+  // Zero-permission SAF / Photo Pickers for Steps 16, 17, and 20
+  val seqVideoPicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) viewModel.importSequenceMedia(context, uri, MediaTrackType.VIDEO)
+  }
+  val seqAudioPicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) viewModel.importSequenceMedia(context, uri, MediaTrackType.AUDIO)
+  }
+  val pendingAssetCategory = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(AssetCategory.PROP) }
+  val assetModelPicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) viewModel.importModelIntoAssetLibrary(context, uri, pendingAssetCategory.value)
+  }
+  val aiRefImagePicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) viewModel.setAi3DReferenceImage(uri)
+  }
+  // Zero-permission SAF launchers for Step 21 (Motion/Anim JSON) & Step 22 (Project Import/Export)
+  val exportMocapTakeLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/json"),
+  ) { uri ->
+    if (uri != null) viewModel.exportActiveMocapTakeToUri(context, uri)
+  }
+  val exportMocapClipLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/json"),
+  ) { uri ->
+    if (uri != null) viewModel.exportActiveMocapClipToUri(context, uri)
+  }
+  val exportProjectSafLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/json"),
+  ) { uri ->
+    if (uri != null) viewModel.exportProjectToSafUri(context, uri)
+  }
+  val importProjectSafLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) viewModel.importProjectFromSafUri(context, uri)
+  }
+
+  // Startup crash-recovery check & lifecycle auto-save on pause
+  val lifecycleOwner = LocalLifecycleOwner.current
+  LaunchedEffect(Unit) {
+    viewModel.initializeSessionStorage(context)
+  }
+  DisposableEffect(lifecycleOwner, context) {
+    val obs = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_PAUSE) {
+        viewModel.onAppPaused(context)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(obs)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+  }
+  // Runtime storage permission strictly for legacy Android <= 9 (API <= 28); API 29+ uses zero-permission MediaStore
+  val pendingLegacySaveAction = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<(() -> Unit)?>(null) }
+  val legacyWritePermLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { granted ->
+    if (granted) pendingLegacySaveAction.value?.invoke()
+    pendingLegacySaveAction.value = null
+  }
+  val runWithStorageSave: (() -> Unit) -> Unit = { action ->
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      action()
+    } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+      action()
+    } else {
+      pendingLegacySaveAction.value = action
+      legacyWritePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+  }
+
+  val launchModelPicker: () -> Unit = { openModelLauncher.launch(arrayOf("*/*")) }
+
+  BackHandler(enabled = state.isInspectorOpen) {
+    viewModel.toggleInspector(open = false)
+  }
+
+  val subSelectionCount = when (state.selectionMode) {
+    SelectionMode.VERTEX -> state.selectedVertices.size
+    SelectionMode.EDGE -> state.selectedEdges.size
+    SelectionMode.FACE -> state.selectedFaces.size
+    SelectionMode.OBJECT -> state.selectedObjectIds.size
+  }
+
+  BoxWithConstraints(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(StudioBgDeep),
+  ) {
+    val isWideLayout = maxWidth >= 700.dp
+    val isCompactBar = maxWidth < 400.dp
+    val inspectorWidth = if (isWideLayout) 308.dp else (maxWidth * 0.80f).coerceAtMost(318.dp)
+
+    Column(modifier = Modifier.fillMaxSize()) {
+      TopStudioBar(
+        projectName = state.projectName,
+        canUndo = state.canUndo,
+        canRedo = state.canRedo,
+        isInspectorOpen = state.isInspectorOpen,
+        compact = isCompactBar,
+        onRenameProject = { viewModel.setShowRenameProjectDialog(true) },
+        onUndo = { viewModel.undo() },
+        onRedo = { viewModel.redo() },
+        onImport = launchModelPicker,
+        onOpenRender = { viewModel.openRenderExportSheet(context) },
+        onOpenNodeEditor = { viewModel.openNodeEditor() },
+        onToggleInspector = { viewModel.toggleInspector() },
+        onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+      )
+
+      StudioWorkspaceBar(
+        activeSceneName = state.activeSceneSlot?.name ?: "Scene 1",
+        hasUnsavedChanges = state.hasUnsavedChanges,
+        onOpenScenes = { viewModel.openSceneManager(context) },
+        onOpenSaveRecovery = { viewModel.openRecoverySheet(context) },
+        onOpenAssets = { viewModel.openAssetLibrary(context) },
+        onOpenMocap = { viewModel.openMotionCapture(context) },
+        onOpenVideoEditor = { viewModel.openVideoEditor() },
+        onOpenCompositor = { viewModel.openCompositor(context) },
+        onOpenNodes = { viewModel.openNodeEditor() },
+        onOpenAi3D = { viewModel.openAi3DGenerator() },
+        onOpenAiHub = { aiConnectViewModel.openHub(context) },
+        onOpenRender = { viewModel.openRenderExportSheet(context) },
+      )
+
+      Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+          // TextureView-backed OpenGL ES 2.0 Viewport
+          ViewportSurface(
+            sceneData = state.sceneData,
+            selectedObjectId = state.selectedObjectId,
+            selectedObjectIds = state.selectedObjectIds,
+            selectionMode = state.selectionMode,
+            selectedVertices = state.selectedVertices,
+            selectedEdges = state.selectedEdges,
+            selectedFaces = state.selectedFaces,
+            activeTool = state.activeTool,
+            settings = state.settings,
+            cameraCommand = state.cameraCommand,
+            onSelectObject = { viewModel.selectObject(it) },
+            onTapVertex = { viewModel.toggleVertexSelection(it) },
+            onTapEdge = { viewModel.toggleEdgeSelection(it) },
+            onTapFace = { viewModel.toggleFaceSelection(it) },
+            onFrameObject = { viewModel.frameObject(it) },
+            onTransformBegin = { viewModel.beginTransformGesture() },
+            onTransformUpdate = { id, t -> viewModel.updateObjectTransform(id, t) },
+            onTransformEnd = { viewModel.endTransformGesture() },
+            onGizmoAxisChanged = { viewModel.onGizmoAxisChanged(it) },
+            onCameraChanged = { viewModel.onCameraChanged(it) },
+            onFpsUpdated = { viewModel.onFpsUpdated(it) },
+            vfxBuffer = state.vfxBuffer,
+            sculptModeEnabled = state.sculptSettings.enabled,
+            weightPaintEnabled = state.rigSettings.weightPaintMode,
+            brushRadius = if (state.rigSettings.weightPaintMode) state.rigSettings.weightBrushRadius else state.sculptSettings.radius,
+            onSculptStrokeBegin = { viewModel.beginSculptStroke() },
+            onSculptStrokeMove = { id, hit, delta, norm -> viewModel.applySculptStroke(id, hit, delta, norm) },
+            onSculptStrokeEnd = { viewModel.endSculptStroke() },
+            onWeightPaintStroke = { id, hit -> viewModel.applyWeightPaintStroke(id, hit) },
+            modifier = Modifier.fillMaxSize().testTag("viewport_gl_surface"),
+          )
+
+          // Top-left Stats + compact Object/Vertex/Edge/Face mode strip
+          Column(
+            modifier = Modifier.align(Alignment.TopStart).padding(start = 10.dp, top = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            if (state.settings.showStats) {
+              ViewportStatsOverlay(
+                fps = state.renderFps,
+                objectCount = state.sceneData.objects.size,
+                triangleCount = state.sceneData.totalTriangles(),
+              )
+            }
+            SelectionModeStrip(
+              activeMode = state.selectionMode,
+              onSelectMode = { viewModel.setSelectionMode(it) },
+            )
+            if (state.selectionMode != SelectionMode.OBJECT) {
+              SubEditQuickBar(
+                onSelectAll = { viewModel.selectAllSubElements() },
+                onClear = { viewModel.clearSubSelection() },
+                onExtrude = { viewModel.extrudeSelected() },
+                onInset = { viewModel.insetSelected() },
+                onBevel = { viewModel.bevelSelected() },
+              )
+            }
+          }
+
+          // Top-right 3D Orientation Axis Triad + Active Camera Preview badge
+          Column(
+            modifier = Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 10.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            OrientationAxisGizmo(
+              cameraState = state.cameraState,
+              onSelectPreset = { viewModel.applyCameraPreset(it) },
+            )
+            if (state.settings.useSceneCamera) {
+              Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = StudioOrangeDim,
+                border = androidx.compose.foundation.BorderStroke(1.dp, StudioOrange),
+                modifier = Modifier.clickable { viewModel.toggleUseSceneCamera(false) },
+              ) {
+                Text(
+                  text = "CAM VIEW • Exit",
+                  style = StudioMonoStyle,
+                  color = StudioOrange,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+              }
+            }
+          }
+
+          // Left Floating Toolbar
+          LeftToolsBar(
+            activeTool = state.activeTool,
+            isMultiSelect = state.isMultiSelectMode,
+            hasSelection = state.selectedObject != null,
+            onSelectTool = { viewModel.setTool(it) },
+            onToggleMultiSelect = { viewModel.toggleMultiSelectMode() },
+            onAddMesh = { viewModel.setShowAddMeshSheet(true) },
+            onFrameSelected = { viewModel.frameObject() },
+            modifier = Modifier.align(Alignment.CenterStart).padding(start = 10.dp),
+          )
+
+          // Active gizmo axis drag readout
+          if (state.activeGizmoAxis != GizmoAxis.NONE) {
+            val axisColor = when (state.activeGizmoAxis) {
+              GizmoAxis.X -> AxisRed
+              GizmoAxis.Y -> AxisGreen
+              GizmoAxis.Z -> AxisBlue
+              else -> StudioGold
+            }
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = StudioPanel,
+              border = androidx.compose.foundation.BorderStroke(1.dp, axisColor),
+              modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
+            ) {
+              Text(
+                text = "${state.activeTool.name} • ${state.activeGizmoAxis.name}",
+                style = StudioMonoStyle,
+                color = axisColor,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+              )
+            }
+          }
+
+          StatusToastBanner(
+            message = state.statusBanner,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 58.dp, start = 16.dp, end = 16.dp),
+          )
+
+          // Bottom-left selected object badge
+          state.selectedObject?.let { sel ->
+            val label = if (state.selectedObjectIds.size > 1) "${state.selectedObjectIds.size} selected" else sel.name
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = StudioPanel.copy(alpha = 0.84f),
+              border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+              modifier = Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = 10.dp),
+            ) {
+              Text(label, style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+            }
+          }
+
+          ShadingModeSwitcher(
+            shadingMode = state.settings.shadingMode,
+            onSelectMode = { viewModel.setShadingMode(it) },
+            onResetCamera = { viewModel.resetCamera() },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 10.dp, bottom = 10.dp),
+          )
+
+          if (!isWideLayout) {
+            androidx.compose.animation.AnimatedVisibility(
+              visible = state.isInspectorOpen,
+              enter = slideInHorizontally { it },
+              exit = slideOutHorizontally { it },
+              modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(inspectorWidth).padding(vertical = 8.dp),
+            ) {
+              InspectorHost(
+                state = state,
+                subSelectionCount = subSelectionCount,
+                viewModel = viewModel,
+                onImportModel = launchModelPicker,
+                onImportBaseTex = { baseTexturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                onImportNormalTex = { normalMapPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+              )
+            }
+          }
+        }
+
+        if (isWideLayout) {
+          androidx.compose.animation.AnimatedVisibility(
+            visible = state.isInspectorOpen,
+            enter = slideInHorizontally { it },
+            exit = slideOutHorizontally { it },
+          ) {
+            InspectorHost(
+              state = state,
+              subSelectionCount = subSelectionCount,
+              viewModel = viewModel,
+              onImportModel = launchModelPicker,
+              onImportBaseTex = { baseTexturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+              onImportNormalTex = { normalMapPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+              modifier = Modifier.width(inspectorWidth),
+            )
+          }
+        }
+      }
+
+      BottomTimelinePanel(
+        sceneData = state.sceneData,
+        isOpen = state.isTimelineOpen,
+        isPlaying = state.isPlaying,
+        isLooping = state.isLooping,
+        currentFrame = state.currentFrame,
+        startFrame = state.startFrame,
+        endFrame = state.endFrame,
+        fps = state.timelineFps,
+        playbackSpeed = state.playbackSpeed,
+        activeClipId = state.activeClipId,
+        hasSelection = state.selectedObject != null,
+        onToggleOpen = { viewModel.toggleTimeline() },
+        onTogglePlay = { viewModel.togglePlayback() },
+        onStopReset = { viewModel.stopAndResetPlayback() },
+        onToggleLoop = { viewModel.toggleLoop() },
+        onAddKeyframe = { viewModel.addOrUpdateKeyframe() },
+        onScrubFrame = { viewModel.scrubFrame(it) },
+        onSelectClip = { viewModel.setActiveClip(it) },
+      )
+    }
+
+    if (state.isImporting) {
+      ImportingOverlay(modifier = Modifier.fillMaxSize())
+    }
+  }
+
+  // Sheets & Dialogs
+  if (state.showAddMeshSheet) {
+    AddMeshSheet(
+      onDismiss = { viewModel.setShowAddMeshSheet(false) },
+      onAddPrimitive = { viewModel.addPrimitive(it) },
+      onImportModel = launchModelPicker,
+    )
+  }
+
+  if (state.showSettingsSheet) {
+    StudioSettingsSheet(
+      settings = state.settings,
+      onDismiss = { viewModel.setShowSettingsSheet(false) },
+      onUpdateSettings = { viewModel.updateSettings(it) },
+      onSelectCameraPreset = { viewModel.applyCameraPreset(it) },
+      onResetScene = { viewModel.resetDefaultScene() },
+    )
+  }
+
+  if (state.showRenameProjectDialog) {
+    RenameTextDialog(
+      title = "Project Name",
+      initialValue = state.projectName,
+      onDismiss = { viewModel.setShowRenameProjectDialog(false) },
+      onConfirm = { viewModel.setProjectName(it) },
+    )
+  }
+
+  state.paintTargetTextureId?.let { texId ->
+    state.sceneData.textures[texId]?.let { texAsset ->
+      TexturePaintDialog(
+        texture = texAsset,
+        onStrokeCommitted = { viewModel.notifyTexturePainted(texId) },
+        onDismiss = { viewModel.closeTexturePainter() },
+      )
+    }
+  }
+
+  if (state.showRenderExportSheet) {
+    RenderExportSheet(
+      capabilities = state.deviceCapabilities,
+      renderConfig = state.renderConfig,
+      exportConfig = state.exportConfig,
+      isRendering = state.isRendering,
+      renderProgress = state.renderProgress,
+      renderedBitmap = state.renderedBitmap,
+      isExporting = state.isExporting,
+      exportProgress = state.exportProgress,
+      exportResult = state.exportResult,
+      exportError = state.exportError,
+      audioFileName = state.exportAudioFileName,
+      onDismiss = { viewModel.closeRenderExportSheet() },
+      onUpdateRenderConfig = { viewModel.updateRenderConfig(it) },
+      onStartRender = { viewModel.startStillRender() },
+      onCancelRender = { viewModel.cancelRender() },
+      onSaveRenderedStill = { runWithStorageSave { viewModel.saveRenderedStill(context) } },
+      onShareRenderedStill = { viewModel.shareRenderedStill(context) },
+      onUpdateExportConfig = { viewModel.updateExportConfig(it) },
+      onPickAudioTrack = { audioTrackPicker.launch(arrayOf("audio/*")) },
+      onClearAudioTrack = { viewModel.clearExportAudioTrack() },
+      onStartExport = { viewModel.startVideoExport(context) },
+      onCancelExport = { viewModel.cancelExport() },
+      onSaveExportToStorage = { runWithStorageSave { viewModel.saveExportToStorage(context) } },
+      onShareExport = { viewModel.shareExport(context) },
+    )
+  }
+
+  if (state.showNodeEditor) {
+    NodeEditorSheet(
+      graph = state.nodeGraph,
+      evalResult = state.nodeEvalResult,
+      textures = state.sceneData.textures,
+      hasSavedGraph = state.hasSavedNodeGraph,
+      onDismiss = { viewModel.closeNodeEditor() },
+      onAddNode = { viewModel.addNode(it) },
+      onMoveNode = { id, dx, dy -> viewModel.moveNode(id, dx, dy) },
+      onDeleteNode = { viewModel.deleteNode(it) },
+      onDuplicateNode = { viewModel.duplicateNode(it) },
+      onUpdateNode = { id, fn -> viewModel.updateNode(id, fn) },
+      onConnectSockets = { fId, fS, tId, tS -> viewModel.connectNodeSockets(fId, fS, tId, tS) },
+      onDisconnectInput = { tId, tS -> viewModel.disconnectNodeInput(tId, tS) },
+      onSaveGraph = { viewModel.saveNodeGraph(context) },
+      onLoadGraph = { viewModel.loadNodeGraph(context) },
+    )
+  }
+
+  if (state.showVideoEditor) {
+    VideoSequenceEditorSheet(
+      project = state.sequenceProject,
+      selectedClipId = state.selectedSeqClipId,
+      isPlaying = state.isSeqPlaying,
+      isExporting = state.isSeqExporting,
+      exportProgressFraction = state.seqExportProgress,
+      exportStatusMessage = state.seqExportMessage,
+      exportedFile = state.seqExportedFile,
+      hasRendered3DClip = state.exportResult != null,
+      onDismiss = { viewModel.closeVideoEditor() },
+      onImportVideo = { seqVideoPicker.launch(arrayOf("video/*")) },
+      onImportAudio = { seqAudioPicker.launch(arrayOf("audio/*")) },
+      onImportRendered3D = { viewModel.importRendered3DIntoSequence(context) },
+      onSelectClip = { viewModel.selectSeqClip(it) },
+      onTogglePlay = { viewModel.toggleSeqPlay() },
+      onSeek = { viewModel.seekSeq(it) },
+      onZoomChange = { viewModel.setSeqZoom(it) },
+      onSplitSelected = { viewModel.splitSelectedSeqClip() },
+      onMergeSelected = { viewModel.mergeSelectedSeqClip() },
+      onDeleteSelected = { viewModel.deleteSelectedSeqClip() },
+      onMoveClipOrder = { id, delta -> viewModel.moveSeqClipOrder(id, delta) },
+      onTrimClip = { id, s, e -> viewModel.trimSeqClip(id, s, e) },
+      onUpdateClipAudio = { id, vol, fi, fo -> viewModel.updateSeqClipAudio(id, vol, fi, fo) },
+      onUpdateClipTransition = { id, t, d -> viewModel.updateSeqClipTransition(id, t, d) },
+      onUpdateClipEffect = { id, fx -> viewModel.updateSeqClipEffect(id, fx) },
+      onUpdateExportFormat = { w, h, f -> viewModel.updateSeqExportFormat(w, h, f) },
+      onStartExport = { viewModel.startSeqExport(context) },
+      onCancelExport = { viewModel.cancelSeqExport() },
+      onSaveExport = { file -> runWithStorageSave { viewModel.saveSeqExportToGallery(context, file) } },
+      onShareExport = { file -> viewModel.shareSeqExport(context, file) },
+    )
+  }
+
+  if (state.showAssetLibrary) {
+    AssetLibrarySheet(
+      assets = state.assetEntries,
+      onDismiss = { viewModel.closeAssetLibrary() },
+      onImportModelToLibrary = { cat ->
+        pendingAssetCategory.value = cat
+        assetModelPicker.launch(arrayOf("*/*"))
+      },
+      onAddAssetToScene = { viewModel.addAssetToActiveScene(context, it) },
+      onToggleFavorite = { viewModel.toggleAssetFavorite(context, it) },
+      onRenameAsset = { id, name -> viewModel.renameAsset(context, id, name) },
+      onDeleteAsset = { viewModel.deleteAsset(context, it) },
+    )
+  }
+
+  if (state.showCompositor) {
+    CompositorSheet(
+      graph = state.compGraph,
+      previewBitmap = state.compPreviewBitmap,
+      hasSavedGraph = state.hasSavedCompGraph,
+      onDismiss = { viewModel.closeCompositor() },
+      onRefreshSourceRender = { viewModel.refreshCompositorSource() },
+      onAddNode = { viewModel.addCompNode(it) },
+      onMoveNode = { id, dx, dy -> viewModel.moveCompNode(id, dx, dy) },
+      onDeleteNode = { viewModel.deleteCompNode(it) },
+      onUpdateNode = { id, fn -> viewModel.updateCompNode(id, fn) },
+      onConnect = { f, t -> viewModel.connectCompNodes(f, t) },
+      onDisconnectInput = { viewModel.disconnectCompInput(it) },
+      onSaveGraph = { viewModel.saveCompGraph(context) },
+      onLoadGraph = { viewModel.loadCompGraph(context) },
+      onSaveCompositedImage = { runWithStorageSave { viewModel.saveCompositedPng(context) } },
+      onShareCompositedImage = { viewModel.shareCompositedPng(context) },
+    )
+  }
+
+  if (state.showSceneManager) {
+    SceneManagerSheet(
+      projectName = state.projectName,
+      scenes = state.sceneSlots,
+      activeSceneId = state.activeSceneId,
+      savedProjects = state.savedProjects,
+      onDismiss = { viewModel.closeSceneManager() },
+      onCreateScene = { viewModel.createNewSceneSlot() },
+      onSwitchScene = { viewModel.switchSceneSlot(it) },
+      onDuplicateScene = { viewModel.duplicateSceneSlot(it) },
+      onRenameScene = { id, name -> viewModel.renameSceneSlot(id, name) },
+      onDeleteScene = { viewModel.deleteSceneSlot(it) },
+      onSaveProjectBundle = { viewModel.saveProjectBundle(context) },
+      onOpenSavedProject = { viewModel.openSavedProjectBundle(context, it) },
+      onDeleteSavedProject = { viewModel.deleteSavedProject(context, it) },
+    )
+  }
+
+  if (state.showAi3DGenerator) {
+    Ai3DGeneratorSheet(
+      request = state.ai3dRequest,
+      status = state.ai3dStatus,
+      generatedAsset = state.ai3dGeneratedAsset,
+      onDismiss = { viewModel.closeAi3DGenerator() },
+      onUpdateRequest = { viewModel.updateAi3DRequest(it) },
+      onPickReferenceImage = { aiRefImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+      onGenerate = { viewModel.startAi3DGeneration(context) },
+      onCancel = { viewModel.cancelAi3DGeneration() },
+      onImportToScene = { viewModel.importAi3DToScene(it) },
+      onSaveToAssetLibrary = { viewModel.saveAi3DToAssetLibrary(context, it) },
+    )
+  }
+
+  if (state.showMotionCapture) {
+    MotionCaptureSheet(
+      activeTake = state.activeMocapTake,
+      savedTakes = state.savedMocapTakes,
+      hasCompatibleSkeleton = viewModel.hasCompatibleSkeleton(),
+      retargetSummary = state.mocapRetargetSummary,
+      onDismiss = { viewModel.closeMotionCapture() },
+      onTakeRecorded = { viewModel.onMocapTakeRecorded(it) },
+      onSmoothTake = { viewModel.smoothActiveMocapTake(it) },
+      onTrimTake = { s, e -> viewModel.trimActiveMocapTake(s, e) },
+      onSaveTake = { viewModel.saveActiveMocapTake(context) },
+      onLoadTake = { viewModel.loadSavedMocapTake(context, it) },
+      onDeleteTake = { viewModel.deleteSavedMocapTake(context, it) },
+      onRetargetToRig = { viewModel.retargetActiveMocapToScene() },
+      onCreateHumanArmature = { viewModel.createHumanArmature() },
+      onExportTakeJson = {
+        val name = (state.activeMocapTake?.name ?: "mocap_take").replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        exportMocapTakeLauncher.launch("${name}.mocap.json")
+      },
+      onExportClipJson = {
+        val name = (state.activeMocapTake?.name ?: "mocap_anim").replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        exportMocapClipLauncher.launch("${name}_anim.json")
+      },
+    )
+  }
+
+  if (state.showRecoverySheet) {
+    ProjectRecoverySheet(
+      projectName = state.projectName,
+      hasUnsavedChanges = state.hasUnsavedChanges,
+      lastSavedAt = state.lastSavedAt,
+      autoSaveInterval = state.autoSaveInterval,
+      versions = state.projectVersions,
+      storageSummary = state.storageSummary,
+      lastIntegrityReport = state.lastIntegrityReport,
+      onDismiss = { viewModel.closeRecoverySheet() },
+      onSaveNow = { viewModel.saveProjectVerified(context) },
+      onSaveAs = { name -> viewModel.saveProjectVerified(context, asName = name) },
+      onCreateBackup = { viewModel.createManualBackup(context) },
+      onSetAutoSaveInterval = { viewModel.setAutoSaveInterval(context, it) },
+      onExportProjectSaf = {
+        val safe = state.projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "project" }
+        exportProjectSafLauncher.launch("${safe}.polyforge.json")
+      },
+      onImportProjectSaf = { importProjectSafLauncher.launch(arrayOf("application/json", "*/*")) },
+      onRestoreVersion = { viewModel.restoreProjectVersion(context, it) },
+      onVerifyVersion = { viewModel.verifyVersionIntegrity(context, it) },
+      onDeleteVersion = { viewModel.deleteProjectVersion(context, it) },
+      onPruneOldVersions = { viewModel.pruneOldProjectVersions(context) },
+    )
+  }
+
+  state.pendingRecoverySnapshot?.let { snap ->
+    RecoveryPromptDialog(
+      snapshot = snap,
+      onRecover = { viewModel.recoverPendingSnapshot(context) },
+      onDiscard = { viewModel.discardPendingRecovery(context) },
+    )
+  }
+
+  if (aiHubState.isOpen) {
+    AiConnectHubSheet(
+      connections = aiHubState.connections,
+      activeConnectionId = aiHubState.activeConnectionId,
+      conversations = aiHubState.conversations,
+      activeConversationId = aiHubState.activeConversationId,
+      draft = aiHubState.draft,
+      isTestingConnection = aiHubState.isTestingConnection,
+      isStreaming = aiHubState.isStreaming,
+      pendingAttachment = aiHubState.pendingAttachment,
+      canUndoAiChange = state.canUndo,
+      statusMessage = aiHubState.statusMessage,
+      onDismiss = { aiConnectViewModel.closeHub() },
+      onSelectConnection = { aiConnectViewModel.selectConnection(it) },
+      onUpdateDraft = { aiConnectViewModel.updateDraft(it) },
+      onStartEditConnection = { aiConnectViewModel.startEditConnection(it) },
+      onStartNewConnection = { aiConnectViewModel.startNewConnection(it) },
+      onSaveConnection = { aiConnectViewModel.saveDraftConnection(context) },
+      onTestDraftConnection = { aiConnectViewModel.testDraftConnection(context) },
+      onTestExistingConnection = { aiConnectViewModel.testExistingConnection(context, it) },
+      onToggleConnectionEnabled = { aiConnectViewModel.toggleConnectionEnabled(context, it) },
+      onDeleteConnection = { aiConnectViewModel.deleteConnection(context, it) },
+      onRemoveDiscoveredModel = { cid, m -> aiConnectViewModel.removeDiscoveredModel(context, cid, m) },
+      onSelectModelForConnection = { cid, m -> aiConnectViewModel.selectModelForConnection(context, cid, m) },
+      onNewConversation = { aiConnectViewModel.newConversation(context) },
+      onSelectConversation = { aiConnectViewModel.selectConversation(it) },
+      onDeleteConversation = { aiConnectViewModel.deleteConversation(context, it) },
+      onPickAttachment = { aiHubImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+      onClearAttachment = { aiConnectViewModel.clearPendingAttachment() },
+      onSendMessage = { text -> aiConnectViewModel.sendMessage(context, text, viewModel.buildSceneSummaryForAi()) },
+      onStopStreaming = { aiConnectViewModel.stopStreaming() },
+      onApplyToolProposal = { msgId, propId ->
+        aiConnectViewModel.findToolProposal(msgId, propId)?.let { prop ->
+          val msg = viewModel.executeAiToolProposal(prop)
+          aiConnectViewModel.markToolProposalApplied(context, msgId, propId, msg)
+        }
+      },
+      onDismissToolProposal = { msgId, propId -> aiConnectViewModel.dismissToolProposal(context, msgId, propId) },
+      onUndoLastAiAction = { viewModel.undo() },
+    )
+  }
+
+  state.errorDialogMessage?.let { msg ->
+    ImportErrorDialog(message = msg, onDismiss = { viewModel.dismissError() })
+  }
+}
+
+@Composable
+private fun InspectorHost(
+  state: com.example.ui.viewmodel.StudioUiState,
+  subSelectionCount: Int,
+  viewModel: StudioViewModel,
+  onImportModel: () -> Unit,
+  onImportBaseTex: () -> Unit,
+  onImportNormalTex: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  RightInspectorPanel(
+    sceneData = state.sceneData,
+    selectedObject = state.selectedObject,
+    selectedObjectIds = state.selectedObjectIds,
+    selectionMode = state.selectionMode,
+    subSelectionCount = subSelectionCount,
+    activeMaterial = state.activeMaterial,
+    activeClip = state.activeClip,
+    activeTab = state.inspectorTab,
+    isPlaying = state.isPlaying,
+    isLooping = state.isLooping,
+    currentFrame = state.currentFrame,
+    startFrame = state.startFrame,
+    endFrame = state.endFrame,
+    fps = state.timelineFps,
+    playbackSpeed = state.playbackSpeed,
+    onSelectTab = { viewModel.setInspectorTab(it) },
+    onClose = { viewModel.toggleInspector(open = false) },
+    onSelectObject = { viewModel.selectObject(it) },
+    onToggleVisibility = { viewModel.toggleObjectVisibility(it) },
+    onDuplicateObject = { viewModel.duplicateObject(it) },
+    onDeleteObject = { viewModel.deleteObject(it) },
+    onRenameObject = { id, name -> viewModel.renameObject(id, name) },
+    onResetTransform = { viewModel.resetSelectedTransform() },
+    onTransformBegin = { viewModel.beginTransformGesture() },
+    onTransformChange = { id, t -> viewModel.updateObjectTransform(id, t) },
+    onTransformEnd = { viewModel.endTransformGesture() },
+    onExtrude = { viewModel.extrudeSelected() },
+    onInset = { viewModel.insetSelected() },
+    onBevel = { viewModel.bevelSelected() },
+    onTranslateSubSelection = { viewModel.translateSubSelection(it) },
+    onCombine = { viewModel.combineSelectedObjects() },
+    onSeparate = { viewModel.separateSelectedObject() },
+    onSelectMaterial = { viewModel.selectActiveMaterial(it) },
+    onCreateMaterial = { viewModel.createNewMaterial() },
+    onAssignMaterial = { viewModel.assignMaterialToSelected(it) },
+    onUpdateMaterial = { c, m, r, o, n, u ->
+      viewModel.updateMaterialProperties(baseColor = c, metallic = m, roughness = r, opacity = o, normalScale = n, recordUndo = u)
+    },
+    onImportBaseTexture = onImportBaseTex,
+    onImportNormalMap = onImportNormalTex,
+    onRemoveTexture = { viewModel.removeTextureFromMaterial(it) },
+    onOpenTexturePainter = { viewModel.openTexturePainter() },
+    onSelectClip = { viewModel.setActiveClip(it) },
+    onTogglePlay = { viewModel.togglePlayback() },
+    onStopReset = { viewModel.stopAndResetPlayback() },
+    onToggleLoop = { viewModel.toggleLoop() },
+    onSetFps = { viewModel.setTimelineFps(it) },
+    onSetSpeed = { viewModel.setPlaybackSpeed(it) },
+    onSetFrameRange = { s, e -> viewModel.setFrameRange(s, e) },
+    onAddKeyframe = { viewModel.addOrUpdateKeyframe() },
+    onDeleteKeyframe = { viewModel.deleteKeyframeAtCurrentFrame() },
+    settings = state.settings,
+    onAddCamera = { viewModel.addCamera() },
+    onSwitchCamera = { id, preview -> viewModel.switchCamera(id, preview) },
+    onToggleUseSceneCamera = { viewModel.toggleUseSceneCamera(it) },
+    onUpdateCameraSettings = { id, cs -> viewModel.updateCameraSettings(id, cs) },
+    onAddLight = { viewModel.addLight(it) },
+    onUpdateLightSettings = { id, ls -> viewModel.updateLightSettings(id, ls) },
+    onUpdateSettings = { viewModel.updateSettings(it) },
+    onImportModel = onImportModel,
+    sculptSettings = state.sculptSettings,
+    onUpdateSculptSettings = { viewModel.updateSculptSettings(it) },
+    onSubdivideForSculpt = { viewModel.subdivideSelectedForSculpt() },
+    rigSettings = state.rigSettings,
+    hasSavedRig = state.hasSavedRig,
+    onCreateHumanArmature = { viewModel.createHumanArmature() },
+    onBindSelectedMesh = { viewModel.bindSelectedMeshToRig() },
+    onUpdateRigSettings = { viewModel.updateRigSettings(it) },
+    onSolveArmIk = { viewModel.solveArmIk(it) },
+    onResetRigPose = { viewModel.resetRigPose() },
+    onSaveRig = { viewModel.saveRigToStorage(context) },
+    onLoadRig = { viewModel.loadRigFromStorage(context) },
+    physicsWorld = state.physicsWorld,
+    selectedBodySettings = state.selectedObjectId?.let { state.physicsBodies[it] } ?: PhysicsBodySettings(),
+    onTogglePhysicsSim = { viewModel.togglePhysicsSimulation(it) },
+    onResetPhysicsSim = { viewModel.resetPhysicsSimulation() },
+    onUpdatePhysicsWorld = { viewModel.updatePhysicsWorld(it) },
+    onUpdatePhysicsBody = { id, bs -> viewModel.updatePhysicsBody(id, bs) },
+    onAddClothSheet = { viewModel.addClothSheet() },
+    vfxSettings = state.vfxSettings,
+    onUpdateVfxSettings = { viewModel.updateVfxSettings(it) },
+    onTriggerExplosion = { viewModel.triggerVfxExplosion() },
+    onResetVfx = { viewModel.resetVfx() },
+    activeSceneName = state.activeSceneSlot?.name ?: "Scene 1",
+    collections = state.activeSceneSlot?.collections ?: emptyList(),
+    onToggleLock = { viewModel.toggleObjectLock(it) },
+    onSetParent = { c, p -> viewModel.setObjectParent(c, p) },
+    onOpenSceneManager = { viewModel.openSceneManager(context) },
+    onCreateCollection = { viewModel.createCollection() },
+    onAssignToCollection = { oid, cid -> viewModel.assignObjectToCollection(oid, cid) },
+    onToggleCollectionVisibility = { viewModel.toggleCollectionVisibility(it) },
+    onToggleCollectionLock = { viewModel.toggleCollectionLock(it) },
+    modifier = modifier,
+  )
+}
+
+@Composable
+private fun SelectionModeStrip(
+  activeMode: SelectionMode,
+  onSelectMode: (SelectionMode) -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(9.dp),
+    color = StudioPanel.copy(alpha = 0.85f),
+    border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+  ) {
+    Row(modifier = Modifier.padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+      listOf(
+        SelectionMode.OBJECT to "Obj",
+        SelectionMode.VERTEX to "Vert",
+        SelectionMode.EDGE to "Edge",
+        SelectionMode.FACE to "Face",
+      ).forEach { (mode, label) ->
+        val sel = mode == activeMode
+        Box(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (sel) StudioOrangeDim else Color.Transparent)
+            .clickable { onSelectMode(mode) }
+            .padding(horizontal = 7.dp, vertical = 4.dp)
+            .testTag("mode_${mode.name.lowercase()}_button"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(label, style = MaterialTheme.typography.labelSmall, color = if (sel) StudioOrange else StudioTextSecondary)
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SubEditQuickBar(
+  onSelectAll: () -> Unit,
+  onClear: () -> Unit,
+  onExtrude: () -> Unit,
+  onInset: () -> Unit,
+  onBevel: () -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(9.dp),
+    color = StudioPanel.copy(alpha = 0.85f),
+    border = androidx.compose.foundation.BorderStroke(1.dp, StudioOrange.copy(alpha = 0.45f)),
+  ) {
+    Row(modifier = Modifier.padding(horizontal = 3.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+      QuickChip("All", onSelectAll)
+      QuickChip("Clr", onClear)
+      QuickChip("Ext", onExtrude, StudioOrange)
+      QuickChip("Ins", onInset, StudioOrange)
+      QuickChip("Bev", onBevel, StudioOrange)
+    }
+  }
+}
+
+@Composable
+private fun QuickChip(label: String, onClick: () -> Unit, tint: Color = StudioTextSecondary) {
+  Box(
+    modifier = Modifier
+      .minimumInteractiveComponentSize()
+      .clip(RoundedCornerShape(6.dp))
+      .clickable(onClick = onClick)
+      .padding(horizontal = 6.dp, vertical = 4.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(label, style = MaterialTheme.typography.labelSmall, color = tint)
+  }
+}

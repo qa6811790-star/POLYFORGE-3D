@@ -1,0 +1,1588 @@
+package com.example.engine.gl
+
+import android.graphics.Bitmap
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
+import android.opengl.Matrix
+import com.example.engine.math.Mat4
+import com.example.engine.math.Quat
+import com.example.engine.math.Ray
+import com.example.engine.math.Vec3
+import com.example.engine.modeling.MeshEditor
+import com.example.engine.scene.AlphaMode
+import com.example.engine.scene.CameraProjectionType
+import com.example.engine.scene.EdgeKey
+import com.example.engine.scene.GizmoAxis
+import com.example.engine.scene.LightSettings
+import com.example.engine.scene.LightType
+import com.example.engine.scene.MaterialData
+import com.example.engine.scene.MeshPrimitive
+import com.example.engine.scene.ObjectType
+import com.example.engine.scene.OrbitCameraState
+import com.example.engine.scene.SceneData
+import com.example.engine.scene.SelectionMode
+import com.example.engine.scene.ShadingMode
+import com.example.engine.scene.TransformTool
+import com.example.engine.scene.ViewportSettings
+import com.example.engine.vfx.VfxRenderBuffer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.IntBuffer
+import java.nio.ShortBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+
+class ViewportRenderer(
+  private val onCameraChanged: (OrbitCameraState) -> Unit,
+  private val onFpsUpdated: (Int) -> Unit,
+) : GLSurfaceView.Renderer {
+
+  private class GpuMesh(
+    val posBuf: FloatBuffer,
+    val normBuf: FloatBuffer,
+    val uvBuf: FloatBuffer,
+    val idxBufShort: ShortBuffer?,
+    val idxBufInt: IntBuffer?,
+    val indexCount: Int,
+    val wireBuf: FloatBuffer,
+    val wireVertCount: Int,
+  )
+
+  private data class CachedTex(val glId: Int, val version: Int)
+
+  // Shared volatile state read on GL thread
+  @Volatile var sceneData: SceneData = SceneData()
+  @Volatile var selectedObjectId: String? = null
+  @Volatile var selectedObjectIds: Set<String> = emptySet()
+  @Volatile var selectionMode: SelectionMode = SelectionMode.OBJECT
+  @Volatile var selectedVertices: Set<Int> = emptySet()
+  @Volatile var selectedEdges: Set<EdgeKey> = emptySet()
+  @Volatile var selectedFaces: Set<Int> = emptySet()
+  @Volatile var activeTool: TransformTool = TransformTool.MOVE
+  @Volatile var activeGizmoAxis: GizmoAxis = GizmoAxis.NONE
+  @Volatile var settings: ViewportSettings = ViewportSettings()
+  @Volatile var vfxBuffer: VfxRenderBuffer? = null
+  @Volatile var sculptModeEnabled: Boolean = false
+  @Volatile var weightPaintEnabled: Boolean = false
+  @Volatile var brushPreviewWorldPos: Vec3? = null
+  @Volatile var brushPreviewRadius: Float = 0.55f
+
+  // Camera with smooth target interpolation
+  @Volatile var currentCamera: OrbitCameraState = OrbitCameraState.DEFAULT
+  @Volatile var targetCamera: OrbitCameraState = OrbitCameraState.DEFAULT
+  @Volatile private var cameraTransitionActive = false
+
+  // Cached matrices for touch raycasting
+  @Volatile private var lastViewProj = Mat4.identity()
+  @Volatile private var lastInvViewProj = Mat4.identity()
+  @Volatile var viewportWidth = 1
+  @Volatile var viewportHeight = 1
+  @Volatile var maxTextureSize = 2048
+
+  private var supportsUintIndices = false
+
+  // GL programs
+  private var programsReady = false
+  private var backdropProgram = 0
+  private var shadowProgram = 0
+  private var meshProgram = 0
+  private var lineProgram = 0
+  private var particleProgram = 0
+  private val gizmoRenderer = GizmoRenderer()
+
+  // Shadow map FBO
+  private var shadowFbo = 0
+  private var shadowColorTex = 0
+  private var shadowDepthRb = 0
+  private var allocatedShadowSize = 0
+  private var shadowFallbackTex = 0
+
+  // Backdrop quad & uniforms
+  private lateinit var backdropBuf: FloatBuffer
+  private var bgPosLoc = 0
+  private var bgSkyZenithLoc = 0
+  private var bgSkyHorizonLoc = 0
+  private var bgSkyGroundLoc = 0
+  private var bgSunTintLoc = 0
+  private var bgHdriStrengthLoc = 0
+  private var bgHdriRotLoc = 0
+  private var bgExposureLoc = 0
+
+  // Shadow shader locations
+  private var sLightMvpLoc = 0
+  private var sPosLoc = 0
+
+  // Mesh shader locations
+  private var mMvpLoc = 0
+  private var mModelLoc = 0
+  private var mNormalMatLoc = 0
+  private var mLightSpaceMatLoc = 0
+  private var mPosLoc = 0
+  private var mNormLoc = 0
+  private var mUvLoc = 0
+  private var mBaseColorLoc = 0
+  private var mMetallicLoc = 0
+  private var mRoughnessLoc = 0
+  private var mEmissiveLoc = 0
+  private var mHasTexLoc = 0
+  private var mBaseTexLoc = 0
+  private var mHasNormalMapLoc = 0
+  private var mNormalMapLoc = 0
+  private var mNormalScaleLoc = 0
+  private var mCamPosLoc = 0
+  private var mLightCountLoc = 0
+  private var mLightPosLoc = 0
+  private var mLightDirLoc = 0
+  private var mLightColorLoc = 0
+  private var mLightParamsLoc = 0
+  private var mLightAreaLoc = 0
+  private var mSkyZenithLoc = 0
+  private var mSkyHorizonLoc = 0
+  private var mSkyGroundLoc = 0
+  private var mHdriStrengthLoc = 0
+  private var mHdriRotLoc = 0
+  private var mAmbientLoc = 0
+  private var mShadowsEnabledLoc = 0
+  private var mShadowMapLoc = 0
+  private var mShadowMapSizeLoc = 0
+  private var mShadowBiasLoc = 0
+  private var mShadowPcfRadiusLoc = 0
+  private var mAoEnabledLoc = 0
+  private var mAoStrengthLoc = 0
+  private var mExposureLoc = 0
+  private var mUnlitLoc = 0
+  private var mAlphaCutoffLoc = 0
+  private var mSelectedLoc = 0
+  private var mSolidModeLoc = 0
+  private var mIsWireTintLoc = 0
+  private var mWireColorLoc = 0
+
+  // Line shader locations
+  private var lMvpLoc = 0
+  private var lAlphaLoc = 0
+  private var lPointSizeLoc = 0
+  private var lPosLoc = 0
+  private var lColorLoc = 0
+
+  // Particle shader locations
+  private var pMvpLoc = 0
+  private var pPosLoc = 0
+  private var pColLoc = 0
+  private var pSizeLoc = 0
+
+  // Static grid & axis buffers
+  private lateinit var gridPosBuf: FloatBuffer
+  private lateinit var gridColBuf: FloatBuffer
+  private var gridVertCount = 0
+
+  private lateinit var axisPosBuf: FloatBuffer
+  private lateinit var axisColBuf: FloatBuffer
+  private var axisVertCount = 0
+
+  private lateinit var cameraHelperPosBuf: FloatBuffer
+  private lateinit var cameraHelperColBuf: FloatBuffer
+  private var cameraHelperVertCount = 0
+
+  private lateinit var pointLightHelperPosBuf: FloatBuffer
+  private lateinit var pointLightHelperColBuf: FloatBuffer
+  private var pointLightHelperVertCount = 0
+
+  private lateinit var spotLightHelperPosBuf: FloatBuffer
+  private lateinit var spotLightHelperColBuf: FloatBuffer
+  private var spotLightHelperVertCount = 0
+
+  private lateinit var areaLightHelperPosBuf: FloatBuffer
+  private lateinit var areaLightHelperColBuf: FloatBuffer
+  private var areaLightHelperVertCount = 0
+
+  private lateinit var sunLightHelperPosBuf: FloatBuffer
+  private lateinit var sunLightHelperColBuf: FloatBuffer
+  private var sunLightHelperVertCount = 0
+
+  // GPU caches
+  private val meshCache = HashMap<String, GpuMesh>()
+  private val textureCache = HashMap<String, CachedTex>()
+  private val defaultMaterial = MaterialData(id = "__default", name = "Default")
+
+  // Reusable math arrays
+  private val viewMat = FloatArray(16)
+  private val projMat = FloatArray(16)
+  private val viewProjMat = FloatArray(16)
+  private val lightViewMat = FloatArray(16)
+  private val lightProjMat = FloatArray(16)
+  private val lightSpaceMat = FloatArray(16)
+  private val mvpMat = FloatArray(16)
+  private val normalMat = FloatArray(9)
+
+  // Light uniform staging buffers (max 4 lights)
+  private val lightPosArr = FloatArray(12)
+  private val lightDirArr = FloatArray(12)
+  private val lightColArr = FloatArray(12)
+  private val lightParamArr = FloatArray(16)
+  private val lightAreaArr = FloatArray(8)
+
+  // FPS tracking
+  private var frameCount = 0
+  private var lastFpsTimestamp = System.nanoTime()
+  private var lastCameraNotify = 0L
+
+  override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+    GLES20.glClearColor(0.08f, 0.09f, 0.11f, 1.0f)
+    GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    GLES20.glEnable(GLES20.GL_CULL_FACE)
+    GLES20.glCullFace(GLES20.GL_BACK)
+
+    val ext = GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: ""
+    supportsUintIndices = ext.contains("GL_OES_element_index_uint")
+
+    val maxTex = IntArray(1)
+    GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTex, 0)
+    maxTextureSize = maxTex[0].coerceAtLeast(1024)
+
+    meshCache.clear()
+    textureCache.clear()
+    shadowFbo = 0
+    shadowColorTex = 0
+    shadowDepthRb = 0
+    allocatedShadowSize = 0
+    shadowFallbackTex = createWhiteShadowFallbackTex()
+
+    programsReady = false
+    try {
+      // Backdrop program
+      backdropProgram = ShaderLibrary.compileProgram(ShaderLibrary.BACKDROP_VERTEX, ShaderLibrary.BACKDROP_FRAGMENT)
+    bgPosLoc = GLES20.glGetAttribLocation(backdropProgram, "aPosition")
+    bgSkyZenithLoc = GLES20.glGetUniformLocation(backdropProgram, "uSkyZenith")
+    bgSkyHorizonLoc = GLES20.glGetUniformLocation(backdropProgram, "uSkyHorizon")
+    bgSkyGroundLoc = GLES20.glGetUniformLocation(backdropProgram, "uSkyGround")
+    bgSunTintLoc = GLES20.glGetUniformLocation(backdropProgram, "uSunTint")
+    bgHdriStrengthLoc = GLES20.glGetUniformLocation(backdropProgram, "uHdriStrength")
+    bgHdriRotLoc = GLES20.glGetUniformLocation(backdropProgram, "uHdriRotRad")
+    bgExposureLoc = GLES20.glGetUniformLocation(backdropProgram, "uExposure")
+    backdropBuf = floatBuffer(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
+
+    // Shadow map program
+    shadowProgram = ShaderLibrary.compileProgram(ShaderLibrary.SHADOW_VERTEX, ShaderLibrary.SHADOW_FRAGMENT)
+    sLightMvpLoc = GLES20.glGetUniformLocation(shadowProgram, "uLightMvp")
+    sPosLoc = GLES20.glGetAttribLocation(shadowProgram, "aPosition")
+
+    // Mesh PBR program
+    meshProgram = ShaderLibrary.compileProgram(ShaderLibrary.MESH_VERTEX, ShaderLibrary.MESH_FRAGMENT)
+    mMvpLoc = GLES20.glGetUniformLocation(meshProgram, "uMvp")
+    mModelLoc = GLES20.glGetUniformLocation(meshProgram, "uModel")
+    mNormalMatLoc = GLES20.glGetUniformLocation(meshProgram, "uNormalMatrix")
+    mLightSpaceMatLoc = GLES20.glGetUniformLocation(meshProgram, "uLightSpaceMatrix")
+    mPosLoc = GLES20.glGetAttribLocation(meshProgram, "aPosition")
+    mNormLoc = GLES20.glGetAttribLocation(meshProgram, "aNormal")
+    mUvLoc = GLES20.glGetAttribLocation(meshProgram, "aTexCoord")
+    mBaseColorLoc = GLES20.glGetUniformLocation(meshProgram, "uBaseColor")
+    mMetallicLoc = GLES20.glGetUniformLocation(meshProgram, "uMetallic")
+    mRoughnessLoc = GLES20.glGetUniformLocation(meshProgram, "uRoughness")
+    mEmissiveLoc = GLES20.glGetUniformLocation(meshProgram, "uEmissive")
+    mHasTexLoc = GLES20.glGetUniformLocation(meshProgram, "uHasTexture")
+    mBaseTexLoc = GLES20.glGetUniformLocation(meshProgram, "uBaseTexture")
+    mHasNormalMapLoc = GLES20.glGetUniformLocation(meshProgram, "uHasNormalMap")
+    mNormalMapLoc = GLES20.glGetUniformLocation(meshProgram, "uNormalMap")
+    mNormalScaleLoc = GLES20.glGetUniformLocation(meshProgram, "uNormalScale")
+    mCamPosLoc = GLES20.glGetUniformLocation(meshProgram, "uCameraPos")
+    mLightCountLoc = GLES20.glGetUniformLocation(meshProgram, "uLightCount")
+    mLightPosLoc = GLES20.glGetUniformLocation(meshProgram, "uLightPos")
+    mLightDirLoc = GLES20.glGetUniformLocation(meshProgram, "uLightDir")
+    mLightColorLoc = GLES20.glGetUniformLocation(meshProgram, "uLightColor")
+    mLightParamsLoc = GLES20.glGetUniformLocation(meshProgram, "uLightParams")
+    mLightAreaLoc = GLES20.glGetUniformLocation(meshProgram, "uLightArea")
+    mSkyZenithLoc = GLES20.glGetUniformLocation(meshProgram, "uSkyZenith")
+    mSkyHorizonLoc = GLES20.glGetUniformLocation(meshProgram, "uSkyHorizon")
+    mSkyGroundLoc = GLES20.glGetUniformLocation(meshProgram, "uSkyGround")
+    mHdriStrengthLoc = GLES20.glGetUniformLocation(meshProgram, "uHdriStrength")
+    mHdriRotLoc = GLES20.glGetUniformLocation(meshProgram, "uHdriRotRad")
+    mAmbientLoc = GLES20.glGetUniformLocation(meshProgram, "uAmbientStrength")
+    mShadowsEnabledLoc = GLES20.glGetUniformLocation(meshProgram, "uShadowsEnabled")
+    mShadowMapLoc = GLES20.glGetUniformLocation(meshProgram, "uShadowMap")
+    mShadowMapSizeLoc = GLES20.glGetUniformLocation(meshProgram, "uShadowMapSize")
+    mShadowBiasLoc = GLES20.glGetUniformLocation(meshProgram, "uShadowBias")
+    mShadowPcfRadiusLoc = GLES20.glGetUniformLocation(meshProgram, "uShadowPcfRadius")
+    mAoEnabledLoc = GLES20.glGetUniformLocation(meshProgram, "uAoEnabled")
+    mAoStrengthLoc = GLES20.glGetUniformLocation(meshProgram, "uAoStrength")
+    mExposureLoc = GLES20.glGetUniformLocation(meshProgram, "uExposure")
+    mUnlitLoc = GLES20.glGetUniformLocation(meshProgram, "uUnlit")
+    mAlphaCutoffLoc = GLES20.glGetUniformLocation(meshProgram, "uAlphaCutoff")
+    mSelectedLoc = GLES20.glGetUniformLocation(meshProgram, "uSelected")
+    mSolidModeLoc = GLES20.glGetUniformLocation(meshProgram, "uSolidMode")
+    mIsWireTintLoc = GLES20.glGetUniformLocation(meshProgram, "uIsWireTint")
+    mWireColorLoc = GLES20.glGetUniformLocation(meshProgram, "uWireColor")
+
+    // Line shader
+    lineProgram = ShaderLibrary.compileProgram(ShaderLibrary.LINE_VERTEX, ShaderLibrary.LINE_FRAGMENT)
+    lMvpLoc = GLES20.glGetUniformLocation(lineProgram, "uMvp")
+    lAlphaLoc = GLES20.glGetUniformLocation(lineProgram, "uAlphaMultiplier")
+    lPointSizeLoc = GLES20.glGetUniformLocation(lineProgram, "uPointSize")
+    lPosLoc = GLES20.glGetAttribLocation(lineProgram, "aPosition")
+    lColorLoc = GLES20.glGetAttribLocation(lineProgram, "aColor")
+
+    // Particle shader for VFX
+    particleProgram = ShaderLibrary.compileProgram(ShaderLibrary.PARTICLE_VERTEX, ShaderLibrary.PARTICLE_FRAGMENT)
+    pMvpLoc = GLES20.glGetUniformLocation(particleProgram, "uMvp")
+    pPosLoc = GLES20.glGetAttribLocation(particleProgram, "aPosition")
+    pColLoc = GLES20.glGetAttribLocation(particleProgram, "aColor")
+    pSizeLoc = GLES20.glGetAttribLocation(particleProgram, "aSize")
+
+    gizmoRenderer.init()
+    buildFloorGridAndAxes()
+    buildHelpers()
+    programsReady = true
+    } catch (t: Throwable) {
+      android.util.Log.e("ViewportRenderer", "GL program initialization failed", t)
+      programsReady = false
+    }
+  }
+
+  override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+    viewportWidth = width.coerceAtLeast(1)
+    viewportHeight = height.coerceAtLeast(1)
+    GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
+  }
+
+  override fun onDrawFrame(gl: GL10?) {
+    frameCount++
+    val now = System.nanoTime()
+    if (now - lastFpsTimestamp >= 500_000_000L) {
+      val fps = ((frameCount * 1_000_000_000.0) / (now - lastFpsTimestamp)).toInt().coerceIn(0, 120)
+      frameCount = 0
+      lastFpsTimestamp = now
+      onFpsUpdated(fps)
+    }
+
+    if (cameraTransitionActive) {
+      val c = currentCamera
+      val t = targetCamera
+      val k = 0.2f
+      val nextYaw = lerpAngle(c.yawDeg, t.yawDeg, k)
+      val nextPitch = c.pitchDeg + (t.pitchDeg - c.pitchDeg) * k
+      val nextDist = c.distance + (t.distance - c.distance) * k
+      val nextTarget = Vec3.lerp(c.target, t.target, k)
+      currentCamera = OrbitCameraState(nextTarget, nextYaw, nextPitch, nextDist, c.fovDeg)
+
+      val done = abs(angleDiff(nextYaw, t.yawDeg)) < 0.08f &&
+        abs(nextPitch - t.pitchDeg) < 0.08f &&
+        abs(nextDist - t.distance) < 0.01f &&
+        nextTarget.distanceTo(t.target) < 0.008f
+      if (done) {
+        currentCamera = t
+        cameraTransitionActive = false
+      }
+      val nowMs = now / 1_000_000L
+      if (nowMs - lastCameraNotify > 32L || done) {
+        lastCameraNotify = nowMs
+        onCameraChanged(currentCamera)
+      }
+    }
+
+    renderFrameInternal(
+      targetW = viewportWidth,
+      targetH = viewportHeight,
+      includeOverlays = true,
+      forceSceneCamera = settings.useSceneCamera,
+      jitterX = 0f,
+      jitterY = 0f,
+    )
+  }
+
+  /**
+   * Renders a clean, production frame (no grid/gizmos/selection highlights) directly into
+   * the currently bound framebuffer (used by OffscreenRenderEngine & VideoExportEngine).
+   */
+  fun renderCleanFrame(
+    targetW: Int,
+    targetH: Int,
+    sceneOverride: SceneData,
+    settingsOverride: ViewportSettings,
+    orbitCamera: OrbitCameraState,
+    useActiveSceneCamera: Boolean,
+    jitterX: Float = 0f,
+    jitterY: Float = 0f,
+  ) {
+    sceneData = sceneOverride
+    settings = settingsOverride
+    currentCamera = orbitCamera
+    selectedObjectId = null
+    selectedObjectIds = emptySet()
+    renderFrameInternal(
+      targetW = targetW,
+      targetH = targetH,
+      includeOverlays = false,
+      forceSceneCamera = useActiveSceneCamera,
+      jitterX = jitterX,
+      jitterY = jitterY,
+    )
+  }
+
+  private fun renderFrameInternal(
+    targetW: Int,
+    targetH: Int,
+    includeOverlays: Boolean,
+    forceSceneCamera: Boolean,
+    jitterX: Float,
+    jitterY: Float,
+  ) {
+    if (!programsReady) {
+      GLES20.glViewport(0, 0, targetW, targetH)
+      GLES20.glClearColor(0.08f, 0.09f, 0.11f, 1.0f)
+      GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+      return
+    }
+    val currentScene = sceneData
+    val currentSettings = settings
+    val worldMatrices = mutableMapOf<String, FloatArray>()
+    val aspect = targetW.toFloat() / targetH.coerceAtLeast(1).toFloat()
+
+    // Determine active view/projection (Orbit vs Scene Camera Perspective/Orthographic)
+    val sceneCamObj = if (forceSceneCamera) {
+      currentScene.findObject(currentSettings.activeCameraId)?.takeIf { it.type == ObjectType.CAMERA }
+        ?: currentScene.cameras().firstOrNull()
+    } else null
+
+    val eye: Vec3
+    if (sceneCamObj != null) {
+      val camWorld = currentScene.worldMatrix(sceneCamObj.id, worldMatrices)
+      val cs = sceneCamObj.effectiveCamera
+      eye = Mat4.decomposeTranslation(camWorld)
+      val fwd = Mat4.transformDirection(camWorld, Vec3(0f, 0f, -1f)).normalized()
+      val up = Mat4.transformDirection(camWorld, Vec3(0f, 1f, 0f)).normalized().let {
+        if (it.lengthSq() < 1e-4f) Vec3.UP else it
+      }
+      val lookTarget = eye + fwd * 5f
+      Matrix.setLookAtM(viewMat, 0, eye.x, eye.y, eye.z, lookTarget.x, lookTarget.y, lookTarget.z, up.x, up.y, up.z)
+      if (cs.projection == CameraProjectionType.ORTHOGRAPHIC) {
+        val halfH = cs.orthoScale.coerceIn(0.5f, 40f) * 0.5f
+        val halfW = halfH * aspect
+        Matrix.orthoM(projMat, 0, -halfW, halfW, -halfH, halfH, cs.nearClip.coerceIn(0.01f, 5f), cs.farClip.coerceIn(20f, 5000f))
+      } else {
+        Matrix.perspectiveM(projMat, 0, cs.fovDeg.coerceIn(8f, 110f), aspect, cs.nearClip.coerceIn(0.01f, 5f), cs.farClip.coerceIn(20f, 5000f))
+      }
+    } else {
+      val cam = currentCamera
+      eye = cam.eyePosition()
+      val near = (cam.distance * 0.02f).coerceIn(0.05f, 1.0f)
+      val far = (cam.distance * 60f).coerceIn(120f, 5000f)
+      Matrix.setLookAtM(viewMat, 0, eye.x, eye.y, eye.z, cam.target.x, cam.target.y, cam.target.z, 0f, 1f, 0f)
+      Matrix.perspectiveM(projMat, 0, cam.fovDeg, aspect, near, far)
+    }
+
+    // Apply sub-pixel AA jitter when accumulating samples in offscreen high-quality render
+    if (jitterX != 0f || jitterY != 0f) {
+      projMat[8] += (jitterX * 2f) / targetW.coerceAtLeast(1)
+      projMat[9] += (jitterY * 2f) / targetH.coerceAtLeast(1)
+    }
+
+    Matrix.multiplyMM(viewProjMat, 0, projMat, 0, viewMat, 0)
+    if (includeOverlays) {
+      lastViewProj = viewProjMat.copyOf()
+      Mat4.invert(viewProjMat)?.let { lastInvViewProj = it }
+    }
+
+    // Gather up to 4 active lights
+    val activeLights = currentScene.objects.filter { it.type == ObjectType.LIGHT && currentScene.isEffectivelyVisible(it.id) }.take(4)
+    val lightCount = if (activeLights.isNotEmpty()) activeLights.size else 1
+    var shadowCasterIdx = -1
+    var shadowBias = 0.004f
+    var shadowSoftness = 1.0f
+
+    if (activeLights.isEmpty()) {
+      // Studio fallback light if all lights hidden/deleted
+      lightPosArr[0] = 3.4f; lightPosArr[1] = 4.8f; lightPosArr[2] = 2.8f
+      lightDirArr[0] = -0.52f; lightDirArr[1] = -0.74f; lightDirArr[2] = -0.43f
+      lightColArr[0] = 1.0f; lightColArr[1] = 0.96f; lightColArr[2] = 0.90f
+      lightParamArr[0] = 1f; lightParamArr[1] = currentSettings.keyLightIntensity; lightParamArr[2] = 24f; lightParamArr[3] = 0.7f
+      lightAreaArr[0] = 1.5f; lightAreaArr[1] = 1.5f
+    } else {
+      activeLights.forEachIndexed { idx, lObj ->
+        val ls = lObj.effectiveLight
+        val wMat = currentScene.worldMatrix(lObj.id, worldMatrices)
+        val pos = Mat4.decomposeTranslation(wMat)
+        val dir = Mat4.transformDirection(wMat, Vec3(0f, 0f, -1f)).normalized().let {
+          if (it.lengthSq() < 1e-4f) Vec3(-0.4f, -0.8f, -0.4f).normalized() else it
+        }
+        val b3 = idx * 3
+        val b4 = idx * 4
+        val b2 = idx * 2
+        lightPosArr[b3] = pos.x; lightPosArr[b3 + 1] = pos.y; lightPosArr[b3 + 2] = pos.z
+        lightDirArr[b3] = dir.x; lightDirArr[b3 + 1] = dir.y; lightDirArr[b3 + 2] = dir.z
+        lightColArr[b3] = ls.colorRgb[0]; lightColArr[b3 + 1] = ls.colorRgb[1]; lightColArr[b3 + 2] = ls.colorRgb[2]
+        val typeCode = when (ls.type) {
+          LightType.POINT -> 0f
+          LightType.DIRECTIONAL -> 1f
+          LightType.SPOT -> 2f
+          LightType.AREA -> 3f
+        }
+        lightParamArr[b4] = typeCode
+        lightParamArr[b4 + 1] = ls.intensity * (if (idx == 0) currentSettings.keyLightIntensity / 1.15f else 1f)
+        lightParamArr[b4 + 2] = ls.range
+        lightParamArr[b4 + 3] = cos(Math.toRadians(ls.spotAngleDeg.coerceIn(5f, 89f).toDouble())).toFloat()
+        lightAreaArr[b2] = if (ls.type == LightType.SPOT) ls.spotSoftness else ls.areaWidth
+        lightAreaArr[b2 + 1] = ls.areaHeight
+        if (shadowCasterIdx < 0 && ls.castShadows) {
+          shadowCasterIdx = idx
+          shadowBias = ls.shadowBias
+          shadowSoftness = ls.shadowSoftness
+        }
+      }
+    }
+
+    // Build draw lists with CPU skeletal skinning
+    data class DrawEntry(val world: FloatArray, val prim: MeshPrimitive, val isSel: Boolean, val overridePos: FloatArray?, val overrideNorm: FloatArray?)
+    val primarySel = selectedObjectId
+    val allSelectedIds = if (selectedObjectIds.isNotEmpty()) selectedObjectIds else setOfNotNull(primarySel)
+    val selectedSubtree = HashSet<String>()
+    if (includeOverlays) {
+      for (id in allSelectedIds) selectedSubtree.addAll(currentScene.subtreeIds(id))
+    }
+
+    val opaqueDrawList = mutableListOf<DrawEntry>()
+    val blendDrawList = mutableListOf<DrawEntry>()
+    for (obj in currentScene.objects) {
+      if (obj.type != ObjectType.MESH || obj.primitives.isEmpty()) continue
+      if (!currentScene.isEffectivelyVisible(obj.id)) continue
+      val world = currentScene.worldMatrix(obj.id, worldMatrices)
+      val worldInv = if (obj.skinId != null) Mat4.invert(world) else null
+      val skin = obj.skinId?.let { currentScene.skins[it] }
+      val isSel = obj.id in selectedSubtree
+      for (prim in obj.primitives) {
+        val mat = currentScene.materials[prim.materialId ?: obj.materialId] ?: defaultMaterial
+        var skPos: FloatArray? = null
+        var skNorm: FloatArray? = null
+        if (skin != null && worldInv != null && prim.isSkinned) {
+          MeshEditor.computeSkinnedArrays(prim, skin, worldInv, currentScene, worldMatrices)?.let {
+            skPos = it.first; skNorm = it.second
+          }
+        }
+        val entry = DrawEntry(world, prim, isSel, skPos, skNorm)
+        if (mat.alphaMode == AlphaMode.BLEND || mat.baseColor[3] < 0.99f) {
+          blendDrawList.add(entry)
+        } else {
+          opaqueDrawList.add(entry)
+        }
+      }
+    }
+
+    // 0. Optional Shadow Map Pass
+    val activeShadowActive = currentSettings.shadowsEnabled && currentSettings.shadingMode != ShadingMode.WIREFRAME && shadowCasterIdx >= 0
+    val desiredShadowSize = currentSettings.shadowQuality.mapSize.coerceAtMost(maxTextureSize)
+    var shadowMapTexToBind = shadowFallbackTex
+    if (activeShadowActive && ensureShadowFbo(desiredShadowSize)) {
+      val b3 = shadowCasterIdx * 3
+      val lPos = Vec3(lightPosArr[b3], lightPosArr[b3 + 1], lightPosArr[b3 + 2])
+      val lDir = Vec3(lightDirArr[b3], lightDirArr[b3 + 1], lightDirArr[b3 + 2]).normalized()
+      val focus = Vec3(0f, 0.5f, 0f)
+      val casterType = lightParamArr[shadowCasterIdx * 4]
+      if (casterType > 0.5f && casterType < 1.5f) {
+        // Directional shadow frustum
+        val sunEye = focus - lDir * 12f
+        Matrix.setLookAtM(lightViewMat, 0, sunEye.x, sunEye.y, sunEye.z, focus.x, focus.y, focus.z, 0f, 1f, 0f)
+        Matrix.orthoM(lightProjMat, 0, -7.5f, 7.5f, -7.5f, 7.5f, 1f, 32f)
+      } else {
+        // Spot/Point/Area shadow frustum
+        val lookAt = lPos + lDir * 5f
+        Matrix.setLookAtM(lightViewMat, 0, lPos.x, lPos.y, lPos.z, lookAt.x, lookAt.y, lookAt.z, 0f, 1f, 0f)
+        Matrix.perspectiveM(lightProjMat, 0, 72f, 1f, 0.5f, 28f)
+      }
+      Matrix.multiplyMM(lightSpaceMat, 0, lightProjMat, 0, lightViewMat, 0)
+
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, shadowFbo)
+      GLES20.glViewport(0, 0, allocatedShadowSize, allocatedShadowSize)
+      GLES20.glClearColor(1f, 1f, 1f, 1f)
+      GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+      GLES20.glUseProgram(shadowProgram)
+      GLES20.glEnableVertexAttribArray(sPosLoc)
+      GLES20.glEnable(GLES20.GL_CULL_FACE)
+      GLES20.glCullFace(GLES20.GL_FRONT)
+      for (entry in opaqueDrawList) {
+        val gpuMesh = getOrUploadMesh(entry.prim)
+        Matrix.multiplyMM(mvpMat, 0, lightSpaceMat, 0, entry.world, 0)
+        GLES20.glUniformMatrix4fv(sLightMvpLoc, 1, false, mvpMat, 0)
+        val pBuf = if (entry.overridePos != null) floatBuffer(entry.overridePos) else gpuMesh.posBuf
+        pBuf.position(0)
+        GLES20.glVertexAttribPointer(sPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
+        if (gpuMesh.idxBufShort != null) {
+          gpuMesh.idxBufShort.position(0)
+          GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
+        } else if (gpuMesh.idxBufInt != null && supportsUintIndices) {
+          gpuMesh.idxBufInt.position(0)
+          GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_INT, gpuMesh.idxBufInt)
+        }
+      }
+      GLES20.glCullFace(GLES20.GL_BACK)
+      GLES20.glDisableVertexAttribArray(sPosLoc)
+      GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+      shadowMapTexToBind = shadowColorTex
+    } else {
+      Matrix.setIdentityM(lightSpaceMat, 0)
+    }
+
+    GLES20.glViewport(0, 0, targetW, targetH)
+    GLES20.glClearColor(0.08f, 0.09f, 0.11f, 1.0f)
+    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+
+    // 1. HDRI Backdrop
+    val hdri = currentSettings.hdriEnvironment
+    val hdriRotRad = Math.toRadians(currentSettings.hdriRotationDeg.toDouble()).toFloat()
+    drawBackdrop(hdri.skyZenith, hdri.horizon, hdri.ground, hdri.sunTint, currentSettings.hdriStrength, hdriRotRad, currentSettings.exposure)
+
+    // 2. Floor grid & axes (only in interactive viewport)
+    if (includeOverlays && (currentSettings.showGrid || currentSettings.showAxes)) {
+      drawGridAndAxes(currentSettings.showGrid, currentSettings.showAxes)
+    }
+
+    // 3. PBR Meshes
+    fun renderList(entries: List<DrawEntry>, isBlend: Boolean) {
+      if (entries.isEmpty()) return
+      GLES20.glUseProgram(meshProgram)
+      GLES20.glUniform3f(mCamPosLoc, eye.x, eye.y, eye.z)
+      GLES20.glUniformMatrix4fv(mLightSpaceMatLoc, 1, false, lightSpaceMat, 0)
+      GLES20.glUniform1i(mLightCountLoc, lightCount)
+      GLES20.glUniform3fv(mLightPosLoc, 4, lightPosArr, 0)
+      GLES20.glUniform3fv(mLightDirLoc, 4, lightDirArr, 0)
+      GLES20.glUniform3fv(mLightColorLoc, 4, lightColArr, 0)
+      GLES20.glUniform4fv(mLightParamsLoc, 4, lightParamArr, 0)
+      GLES20.glUniform2fv(mLightAreaLoc, 4, lightAreaArr, 0)
+
+      GLES20.glUniform3f(mSkyZenithLoc, hdri.skyZenith[0], hdri.skyZenith[1], hdri.skyZenith[2])
+      GLES20.glUniform3f(mSkyHorizonLoc, hdri.horizon[0], hdri.horizon[1], hdri.horizon[2])
+      GLES20.glUniform3f(mSkyGroundLoc, hdri.ground[0], hdri.ground[1], hdri.ground[2])
+      GLES20.glUniform1f(mHdriStrengthLoc, currentSettings.hdriStrength)
+      GLES20.glUniform1f(mHdriRotLoc, hdriRotRad)
+      GLES20.glUniform1f(mAmbientLoc, currentSettings.ambientStrength)
+
+      GLES20.glUniform1f(mShadowsEnabledLoc, if (activeShadowActive && shadowMapTexToBind == shadowColorTex) 1f else 0f)
+      GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, shadowMapTexToBind)
+      GLES20.glUniform1i(mShadowMapLoc, 2)
+      GLES20.glUniform1f(mShadowMapSizeLoc, allocatedShadowSize.coerceAtLeast(512).toFloat())
+      GLES20.glUniform1f(mShadowBiasLoc, shadowBias)
+      GLES20.glUniform1f(mShadowPcfRadiusLoc, currentSettings.shadowQuality.pcfRadius * shadowSoftness)
+
+      GLES20.glUniform1f(mAoEnabledLoc, if (currentSettings.aoEnabled) 1f else 0f)
+      GLES20.glUniform1f(mAoStrengthLoc, currentSettings.aoStrength)
+      GLES20.glUniform1f(mExposureLoc, currentSettings.exposure)
+      GLES20.glUniform1f(mSolidModeLoc, if (currentSettings.shadingMode == ShadingMode.SOLID) 1f else 0f)
+
+      GLES20.glEnableVertexAttribArray(mPosLoc)
+      GLES20.glEnableVertexAttribArray(mNormLoc)
+      GLES20.glEnableVertexAttribArray(mUvLoc)
+
+      if (isBlend) {
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDepthMask(false)
+      } else {
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDepthMask(true)
+      }
+
+      for (entry in entries) {
+        val gpuMesh = getOrUploadMesh(entry.prim)
+        val mat = currentScene.materials[entry.prim.materialId] ?: defaultMaterial
+
+        if (mat.doubleSided || currentSettings.shadingMode == ShadingMode.WIREFRAME || isBlend) {
+          GLES20.glDisable(GLES20.GL_CULL_FACE)
+        } else {
+          GLES20.glEnable(GLES20.GL_CULL_FACE)
+        }
+
+        Matrix.multiplyMM(mvpMat, 0, viewProjMat, 0, entry.world, 0)
+        computeNormalMatrix(entry.world, normalMat)
+
+        GLES20.glUniformMatrix4fv(mMvpLoc, 1, false, mvpMat, 0)
+        GLES20.glUniformMatrix4fv(mModelLoc, 1, false, entry.world, 0)
+        GLES20.glUniformMatrix3fv(mNormalMatLoc, 1, false, normalMat, 0)
+        GLES20.glUniform4f(mBaseColorLoc, mat.baseColor[0], mat.baseColor[1], mat.baseColor[2], mat.baseColor[3])
+        GLES20.glUniform1f(mMetallicLoc, mat.metallic)
+        GLES20.glUniform1f(mRoughnessLoc, mat.roughness)
+        GLES20.glUniform3f(mEmissiveLoc, mat.emissive[0], mat.emissive[1], mat.emissive[2])
+        GLES20.glUniform1f(mUnlitLoc, if (mat.unlit) 1f else 0f)
+        GLES20.glUniform1f(mAlphaCutoffLoc, if (mat.alphaMode == AlphaMode.MASK) mat.alphaCutoff else 0f)
+        GLES20.glUniform1f(mSelectedLoc, if (includeOverlays && entry.isSel && selectionMode == SelectionMode.OBJECT) 1f else 0f)
+
+        val baseTexAsset = mat.baseColorTextureId?.let { currentScene.textures[it] }
+        val baseGlTex = baseTexAsset?.let { getOrUploadTexture(it.id, it.bitmap, it.version) }
+        if (baseGlTex != null && currentSettings.shadingMode == ShadingMode.MATERIAL) {
+          GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+          GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, baseGlTex)
+          GLES20.glUniform1i(mBaseTexLoc, 0)
+          GLES20.glUniform1f(mHasTexLoc, 1f)
+        } else {
+          GLES20.glUniform1f(mHasTexLoc, 0f)
+        }
+
+        val normalTexAsset = mat.normalTextureId?.let { currentScene.textures[it] }
+        val normalGlTex = normalTexAsset?.let { getOrUploadTexture(it.id, it.bitmap, it.version) }
+        if (normalGlTex != null && currentSettings.shadingMode == ShadingMode.MATERIAL) {
+          GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+          GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, normalGlTex)
+          GLES20.glUniform1i(mNormalMapLoc, 1)
+          GLES20.glUniform1f(mHasNormalMapLoc, 1f)
+          GLES20.glUniform1f(mNormalScaleLoc, mat.normalScale)
+        } else {
+          GLES20.glUniform1f(mHasNormalMapLoc, 0f)
+        }
+
+        val pBuf = if (entry.overridePos != null) floatBuffer(entry.overridePos) else gpuMesh.posBuf
+        val nBuf = if (entry.overrideNorm != null) floatBuffer(entry.overrideNorm) else gpuMesh.normBuf
+        pBuf.position(0)
+        nBuf.position(0)
+        gpuMesh.uvBuf.position(0)
+        GLES20.glVertexAttribPointer(mPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
+        GLES20.glVertexAttribPointer(mNormLoc, 3, GLES20.GL_FLOAT, false, 0, nBuf)
+        GLES20.glVertexAttribPointer(mUvLoc, 2, GLES20.GL_FLOAT, false, 0, gpuMesh.uvBuf)
+
+        if (currentSettings.shadingMode != ShadingMode.WIREFRAME) {
+          GLES20.glUniform1f(mIsWireTintLoc, 0f)
+          if (gpuMesh.idxBufShort != null) {
+            gpuMesh.idxBufShort.position(0)
+            GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
+          } else if (gpuMesh.idxBufInt != null && supportsUintIndices) {
+            gpuMesh.idxBufInt.position(0)
+            GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_INT, gpuMesh.idxBufInt)
+          }
+        }
+
+        val drawWire = currentSettings.shadingMode == ShadingMode.WIREFRAME ||
+          (includeOverlays && (currentSettings.showWireframeOverlay || entry.isSel))
+        if (drawWire) {
+          GLES20.glUniform1f(mIsWireTintLoc, 1f)
+          if (includeOverlays && entry.isSel && currentSettings.shadingMode != ShadingMode.WIREFRAME) {
+            GLES20.glUniform3f(mWireColorLoc, 0.96f, 0.49f, 0.20f)
+            GLES20.glLineWidth(2.1f)
+          } else if (currentSettings.shadingMode == ShadingMode.WIREFRAME) {
+            GLES20.glUniform3f(mWireColorLoc, 0.72f, 0.78f, 0.88f)
+            GLES20.glLineWidth(1.4f)
+          } else {
+            GLES20.glUniform3f(mWireColorLoc, 0.22f, 0.26f, 0.34f)
+            GLES20.glLineWidth(1.2f)
+          }
+          if (gpuMesh.wireVertCount > 0) {
+            gpuMesh.wireBuf.position(0)
+            GLES20.glVertexAttribPointer(mPosLoc, 3, GLES20.GL_FLOAT, false, 0, gpuMesh.wireBuf)
+            GLES20.glDrawArrays(GLES20.GL_LINES, 0, gpuMesh.wireVertCount)
+          }
+        }
+      }
+
+      GLES20.glDepthMask(true)
+      GLES20.glDisable(GLES20.GL_BLEND)
+      GLES20.glEnable(GLES20.GL_CULL_FACE)
+      GLES20.glDisableVertexAttribArray(mPosLoc)
+      GLES20.glDisableVertexAttribArray(mNormLoc)
+      GLES20.glDisableVertexAttribArray(mUvLoc)
+    }
+
+    renderList(opaqueDrawList, false)
+    if (blendDrawList.isNotEmpty()) {
+      blendDrawList.sortByDescending { eye.distanceTo(Mat4.decomposeTranslation(it.world)) }
+      renderList(blendDrawList, true)
+    }
+
+    // Render live GPU VFX particles (smoke, fire, water, fluid swirl, explosions)
+    vfxBuffer?.let { vfx ->
+      if (vfx.count > 0) drawVfxParticles(vfx)
+    }
+
+    if (includeOverlays) {
+      if (currentSettings.showHelpers) {
+        drawSceneHelpers(currentScene, worldMatrices, primarySel, sceneCamObj?.id)
+      }
+
+      brushPreviewWorldPos?.let { center ->
+        if (sculptModeEnabled || weightPaintEnabled) {
+          drawBrushCursor(center, brushPreviewRadius, if (weightPaintEnabled) floatArrayOf(0.28f, 0.85f, 1.0f, 0.9f) else floatArrayOf(1.0f, 0.56f, 0.16f, 0.9f))
+        }
+      }
+
+      val selObj = currentScene.findObject(primarySel)
+      if (selObj != null && selObj.type == ObjectType.MESH && selObj.primitives.isNotEmpty() && selectionMode != SelectionMode.OBJECT && !sculptModeEnabled && !weightPaintEnabled) {
+        drawSubObjectOverlay(selObj.primitives.first(), currentScene.worldMatrix(selObj.id, worldMatrices))
+      }
+
+      if (currentSettings.showBones && currentScene.objects.any { it.type == ObjectType.BONE }) {
+        GLES20.glClear(GLES20.GL_DEPTH_BUFFER_BIT)
+        drawBonesOverlay(currentScene, worldMatrices, allSelectedIds)
+      }
+
+      if (selObj != null && activeTool != TransformTool.SELECT && selectionMode == SelectionMode.OBJECT && !sculptModeEnabled && !weightPaintEnabled) {
+        val origin = computeSelectionPivot(currentScene, selObj.id, worldMatrices)
+        GLES20.glClear(GLES20.GL_DEPTH_BUFFER_BIT)
+        gizmoRenderer.draw(viewProjMat, origin, eye, activeTool, activeGizmoAxis)
+      }
+
+      pruneUnusedCaches(currentScene)
+    }
+  }
+
+  private fun drawVfxParticles(vfx: VfxRenderBuffer) {
+    GLES20.glUseProgram(particleProgram)
+    GLES20.glUniformMatrix4fv(pMvpLoc, 1, false, viewProjMat, 0)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    if (vfx.additiveBlend) {
+      GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE)
+    } else {
+      GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    }
+    GLES20.glDepthMask(false)
+    GLES20.glDisable(GLES20.GL_CULL_FACE)
+    val pb = floatBuffer(vfx.positions)
+    val cb = floatBuffer(vfx.colors)
+    val sb = floatBuffer(vfx.sizes)
+    GLES20.glEnableVertexAttribArray(pPosLoc)
+    GLES20.glEnableVertexAttribArray(pColLoc)
+    GLES20.glEnableVertexAttribArray(pSizeLoc)
+    GLES20.glVertexAttribPointer(pPosLoc, 3, GLES20.GL_FLOAT, false, 0, pb)
+    GLES20.glVertexAttribPointer(pColLoc, 4, GLES20.GL_FLOAT, false, 0, cb)
+    GLES20.glVertexAttribPointer(pSizeLoc, 1, GLES20.GL_FLOAT, false, 0, sb)
+    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vfx.count)
+    GLES20.glDisableVertexAttribArray(pPosLoc)
+    GLES20.glDisableVertexAttribArray(pColLoc)
+    GLES20.glDisableVertexAttribArray(pSizeLoc)
+    GLES20.glDepthMask(true)
+    GLES20.glDisable(GLES20.GL_BLEND)
+    GLES20.glEnable(GLES20.GL_CULL_FACE)
+  }
+
+  private fun drawBrushCursor(center: Vec3, radius: Float, rgba: FloatArray) {
+    val segs = 28
+    val pos = FloatArray(segs * 6)
+    val col = FloatArray(segs * 8)
+    for (i in 0 until segs) {
+      val a0 = (i.toFloat() / segs) * 2f * PI.toFloat()
+      val a1 = ((i + 1).toFloat() / segs) * 2f * PI.toFloat()
+      val b6 = i * 6
+      pos[b6] = center.x + cos(a0) * radius; pos[b6 + 1] = center.y; pos[b6 + 2] = center.z + sin(a0) * radius
+      pos[b6 + 3] = center.x + cos(a1) * radius; pos[b6 + 4] = center.y; pos[b6 + 5] = center.z + sin(a1) * radius
+      val b8 = i * 8
+      col[b8] = rgba[0]; col[b8 + 1] = rgba[1]; col[b8 + 2] = rgba[2]; col[b8 + 3] = rgba[3]
+      col[b8 + 4] = rgba[0]; col[b8 + 5] = rgba[1]; col[b8 + 6] = rgba[2]; col[b8 + 7] = rgba[3]
+    }
+    GLES20.glUseProgram(lineProgram)
+    GLES20.glUniformMatrix4fv(lMvpLoc, 1, false, viewProjMat, 0)
+    GLES20.glUniform1f(lAlphaLoc, 1f)
+    GLES20.glUniform1f(lPointSizeLoc, 1f)
+    GLES20.glLineWidth(2.6f)
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    GLES20.glEnableVertexAttribArray(lPosLoc)
+    GLES20.glEnableVertexAttribArray(lColorLoc)
+    GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(pos))
+    GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(col))
+    GLES20.glDrawArrays(GLES20.GL_LINES, 0, segs * 2)
+    GLES20.glDisableVertexAttribArray(lPosLoc)
+    GLES20.glDisableVertexAttribArray(lColorLoc)
+    GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+  }
+
+  private fun ensureShadowFbo(size: Int): Boolean {
+    if (shadowFbo != 0 && allocatedShadowSize == size) return true
+    releaseShadowFbo()
+
+    val fboArr = IntArray(1)
+    GLES20.glGenFramebuffers(1, fboArr, 0)
+    val texArr = IntArray(1)
+    GLES20.glGenTextures(1, texArr, 0)
+    val rbArr = IntArray(1)
+    GLES20.glGenRenderbuffers(1, rbArr, 0)
+
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texArr[0])
+    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, size, size, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+    GLES20.glBindRenderbuffer(GLES20.GL_RENDERBUFFER, rbArr[0])
+    GLES20.glRenderbufferStorage(GLES20.GL_RENDERBUFFER, GLES20.GL_DEPTH_COMPONENT16, size, size)
+
+    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboArr[0])
+    GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, texArr[0], 0)
+    GLES20.glFramebufferRenderbuffer(GLES20.GL_FRAMEBUFFER, GLES20.GL_DEPTH_ATTACHMENT, GLES20.GL_RENDERBUFFER, rbArr[0])
+
+    val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+
+    if (status == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+      shadowFbo = fboArr[0]
+      shadowColorTex = texArr[0]
+      shadowDepthRb = rbArr[0]
+      allocatedShadowSize = size
+      return true
+    } else {
+      GLES20.glDeleteFramebuffers(1, fboArr, 0)
+      GLES20.glDeleteTextures(1, texArr, 0)
+      GLES20.glDeleteRenderbuffers(1, rbArr, 0)
+      return false
+    }
+  }
+
+  private fun releaseShadowFbo() {
+    if (shadowFbo != 0) {
+      GLES20.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
+      shadowFbo = 0
+    }
+    if (shadowColorTex != 0) {
+      GLES20.glDeleteTextures(1, intArrayOf(shadowColorTex), 0)
+      shadowColorTex = 0
+    }
+    if (shadowDepthRb != 0) {
+      GLES20.glDeleteRenderbuffers(1, intArrayOf(shadowDepthRb), 0)
+      shadowDepthRb = 0
+    }
+    allocatedShadowSize = 0
+  }
+
+  private fun createWhiteShadowFallbackTex(): Int {
+    val ids = IntArray(1)
+    GLES20.glGenTextures(1, ids, 0)
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+    val white = ByteBuffer.allocateDirect(4).apply { put(byteArrayOf(-1, -1, -1, -1)); position(0) }
+    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, white)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+    return ids[0]
+  }
+
+  fun releaseResources() {
+    releaseShadowFbo()
+    if (shadowFallbackTex != 0) {
+      GLES20.glDeleteTextures(1, intArrayOf(shadowFallbackTex), 0)
+      shadowFallbackTex = 0
+    }
+    val texIds = textureCache.values.map { it.glId }.toIntArray()
+    if (texIds.isNotEmpty()) GLES20.glDeleteTextures(texIds.size, texIds, 0)
+    textureCache.clear()
+    meshCache.clear()
+  }
+
+  private fun drawSubObjectOverlay(prim: MeshPrimitive, world: FloatArray) {
+    Matrix.multiplyMM(mvpMat, 0, viewProjMat, 0, world, 0)
+    GLES20.glUseProgram(lineProgram)
+    GLES20.glUniformMatrix4fv(lMvpLoc, 1, false, mvpMat, 0)
+    GLES20.glUniform1f(lAlphaLoc, 1.0f)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    GLES20.glEnableVertexAttribArray(lPosLoc)
+    GLES20.glEnableVertexAttribArray(lColorLoc)
+
+    when (selectionMode) {
+      SelectionMode.VERTEX -> {
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glUniform1f(lPointSizeLoc, 15f)
+        val count = prim.vertexCount
+        val cols = FloatArray(count * 4)
+        for (i in 0 until count) {
+          val sel = i in selectedVertices
+          cols[i * 4] = if (sel) 1.0f else 0.72f
+          cols[i * 4 + 1] = if (sel) 0.56f else 0.85f
+          cols[i * 4 + 2] = if (sel) 0.14f else 1.0f
+          cols[i * 4 + 3] = if (sel) 1.0f else 0.78f
+        }
+        GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(prim.positions))
+        GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(cols))
+        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, count)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+      }
+
+      SelectionMode.EDGE -> {
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        val edges = prim.uniqueEdges()
+        val pos = ArrayList<Float>(edges.size * 6)
+        val col = ArrayList<Float>(edges.size * 8)
+        for (e in edges) {
+          val sel = e in selectedEdges
+          val a = e.a * 3; val b = e.b * 3
+          if (a + 2 >= prim.positions.size || b + 2 >= prim.positions.size) continue
+          pos.add(prim.positions[a]); pos.add(prim.positions[a + 1]); pos.add(prim.positions[a + 2])
+          pos.add(prim.positions[b]); pos.add(prim.positions[b + 1]); pos.add(prim.positions[b + 2])
+          val r = if (sel) 1.0f else 0.55f
+          val g = if (sel) 0.56f else 0.72f
+          val bl = if (sel) 0.12f else 0.95f
+          val al = if (sel) 1.0f else 0.35f
+          col.addAll(listOf(r, g, bl, al, r, g, bl, al))
+        }
+        if (pos.isNotEmpty()) {
+          GLES20.glLineWidth(4.5f)
+          GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(pos.toFloatArray()))
+          GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(col.toFloatArray()))
+          GLES20.glDrawArrays(GLES20.GL_LINES, 0, pos.size / 3)
+        }
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+      }
+
+      SelectionMode.FACE -> {
+        if (selectedFaces.isNotEmpty()) {
+          val pos = ArrayList<Float>(selectedFaces.size * 9)
+          val col = ArrayList<Float>(selectedFaces.size * 12)
+          for (f in selectedFaces) {
+            if (f * 3 + 2 >= prim.indices.size) continue
+            for (k in 0 until 3) {
+              val vi = prim.indices[f * 3 + k] * 3
+              if (vi + 2 < prim.positions.size) {
+                pos.add(prim.positions[vi]); pos.add(prim.positions[vi + 1]); pos.add(prim.positions[vi + 2])
+                col.addAll(listOf(1.0f, 0.52f, 0.16f, 0.45f))
+              }
+            }
+          }
+          if (pos.isNotEmpty()) {
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+            GLES20.glDepthFunc(GLES20.GL_LEQUAL)
+            GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(pos.toFloatArray()))
+            GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(col.toFloatArray()))
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, pos.size / 3)
+            GLES20.glDepthFunc(GLES20.GL_LESS)
+            GLES20.glEnable(GLES20.GL_CULL_FACE)
+          }
+        }
+      }
+
+      SelectionMode.OBJECT -> Unit
+    }
+
+    GLES20.glDisableVertexAttribArray(lPosLoc)
+    GLES20.glDisableVertexAttribArray(lColorLoc)
+    GLES20.glDisable(GLES20.GL_BLEND)
+  }
+
+  private fun drawBonesOverlay(scene: SceneData, worldMatrices: MutableMap<String, FloatArray>, selectedIds: Set<String>) {
+    val bones = scene.objects.filter { it.type == ObjectType.BONE && scene.isEffectivelyVisible(it.id) }
+    if (bones.isEmpty()) return
+    val linePos = ArrayList<Float>()
+    val lineCol = ArrayList<Float>()
+    val ptPos = ArrayList<Float>()
+    val ptCol = ArrayList<Float>()
+
+    for (bone in bones) {
+      val bPos = Mat4.decomposeTranslation(scene.worldMatrix(bone.id, worldMatrices))
+      val isSel = bone.id in selectedIds
+      ptPos.add(bPos.x); ptPos.add(bPos.y); ptPos.add(bPos.z)
+      if (isSel) ptCol.addAll(listOf(1.0f, 0.56f, 0.14f, 1.0f))
+      else ptCol.addAll(listOf(0.32f, 0.84f, 0.96f, 0.95f))
+
+      val parent = scene.findObject(bone.parentId)
+      if (parent != null && parent.type == ObjectType.BONE) {
+        val pPos = Mat4.decomposeTranslation(scene.worldMatrix(parent.id, worldMatrices))
+        linePos.addAll(listOf(pPos.x, pPos.y, pPos.z, bPos.x, bPos.y, bPos.z))
+        val r = if (isSel) 1.0f else 0.25f
+        val g = if (isSel) 0.65f else 0.85f
+        val b = if (isSel) 0.20f else 0.96f
+        lineCol.addAll(listOf(r, g, b, 0.9f, r, g, b, 0.9f))
+      }
+    }
+
+    GLES20.glUseProgram(lineProgram)
+    GLES20.glUniformMatrix4fv(lMvpLoc, 1, false, viewProjMat, 0)
+    GLES20.glUniform1f(lAlphaLoc, 1f)
+    GLES20.glEnableVertexAttribArray(lPosLoc)
+    GLES20.glEnableVertexAttribArray(lColorLoc)
+
+    if (linePos.isNotEmpty()) {
+      GLES20.glLineWidth(3.5f)
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(linePos.toFloatArray()))
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(lineCol.toFloatArray()))
+      GLES20.glDrawArrays(GLES20.GL_LINES, 0, linePos.size / 3)
+    }
+    if (ptPos.isNotEmpty()) {
+      GLES20.glUniform1f(lPointSizeLoc, 14f)
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, floatBuffer(ptPos.toFloatArray()))
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, floatBuffer(ptCol.toFloatArray()))
+      GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptPos.size / 3)
+    }
+
+    GLES20.glDisableVertexAttribArray(lPosLoc)
+    GLES20.glDisableVertexAttribArray(lColorLoc)
+  }
+
+  private fun drawBackdrop(
+    skyZenith: FloatArray,
+    skyHorizon: FloatArray,
+    skyGround: FloatArray,
+    sunTint: FloatArray,
+    hdriStrength: Float,
+    hdriRotRad: Float,
+    exposure: Float,
+  ) {
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    GLES20.glDepthMask(false)
+    GLES20.glDisable(GLES20.GL_CULL_FACE)
+    GLES20.glUseProgram(backdropProgram)
+    GLES20.glUniform3f(bgSkyZenithLoc, skyZenith[0], skyZenith[1], skyZenith[2])
+    GLES20.glUniform3f(bgSkyHorizonLoc, skyHorizon[0], skyHorizon[1], skyHorizon[2])
+    GLES20.glUniform3f(bgSkyGroundLoc, skyGround[0], skyGround[1], skyGround[2])
+    GLES20.glUniform3f(bgSunTintLoc, sunTint[0], sunTint[1], sunTint[2])
+    GLES20.glUniform1f(bgHdriStrengthLoc, hdriStrength)
+    GLES20.glUniform1f(bgHdriRotLoc, hdriRotRad)
+    GLES20.glUniform1f(bgExposureLoc, exposure)
+    backdropBuf.position(0)
+    GLES20.glEnableVertexAttribArray(bgPosLoc)
+    GLES20.glVertexAttribPointer(bgPosLoc, 2, GLES20.GL_FLOAT, false, 0, backdropBuf)
+    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    GLES20.glDisableVertexAttribArray(bgPosLoc)
+    GLES20.glDepthMask(true)
+    GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    GLES20.glEnable(GLES20.GL_CULL_FACE)
+  }
+
+  private fun drawGridAndAxes(showGrid: Boolean, showAxes: Boolean) {
+    GLES20.glUseProgram(lineProgram)
+    GLES20.glUniformMatrix4fv(lMvpLoc, 1, false, viewProjMat, 0)
+    GLES20.glUniform1f(lPointSizeLoc, 1f)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    GLES20.glEnableVertexAttribArray(lPosLoc)
+    GLES20.glEnableVertexAttribArray(lColorLoc)
+
+    if (showGrid) {
+      GLES20.glLineWidth(1.5f)
+      GLES20.glUniform1f(lAlphaLoc, 1f)
+      gridPosBuf.position(0); gridColBuf.position(0)
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, gridPosBuf)
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, gridColBuf)
+      GLES20.glDrawArrays(GLES20.GL_LINES, 0, gridVertCount)
+    }
+    if (showAxes) {
+      GLES20.glLineWidth(3.2f)
+      GLES20.glUniform1f(lAlphaLoc, 1f)
+      axisPosBuf.position(0); axisColBuf.position(0)
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, axisPosBuf)
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, axisColBuf)
+      GLES20.glDrawArrays(GLES20.GL_LINES, 0, axisVertCount)
+    }
+
+    GLES20.glDisableVertexAttribArray(lPosLoc)
+    GLES20.glDisableVertexAttribArray(lColorLoc)
+    GLES20.glDisable(GLES20.GL_BLEND)
+  }
+
+  private fun drawSceneHelpers(
+    scene: SceneData,
+    worldMatrices: MutableMap<String, FloatArray>,
+    selectedId: String?,
+    hiddenActiveCameraId: String?,
+  ) {
+    GLES20.glUseProgram(lineProgram)
+    GLES20.glUniform1f(lPointSizeLoc, 1f)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    GLES20.glEnableVertexAttribArray(lPosLoc)
+    GLES20.glEnableVertexAttribArray(lColorLoc)
+    GLES20.glLineWidth(2.4f)
+
+    for (obj in scene.objects) {
+      if (!scene.isEffectivelyVisible(obj.id)) continue
+      if (obj.type != ObjectType.CAMERA && obj.type != ObjectType.LIGHT) continue
+      if (obj.id == hiddenActiveCameraId) continue
+      val world = scene.worldMatrix(obj.id, worldMatrices)
+      Matrix.multiplyMM(mvpMat, 0, viewProjMat, 0, world, 0)
+      GLES20.glUniformMatrix4fv(lMvpLoc, 1, false, mvpMat, 0)
+      GLES20.glUniform1f(lAlphaLoc, if (obj.id == selectedId) 1.0f else 0.72f)
+
+      if (obj.type == ObjectType.CAMERA) {
+        cameraHelperPosBuf.position(0); cameraHelperColBuf.position(0)
+        GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, cameraHelperPosBuf)
+        GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, cameraHelperColBuf)
+        GLES20.glDrawArrays(GLES20.GL_LINES, 0, cameraHelperVertCount)
+      } else {
+        val (pBuf, cBuf, count) = when (obj.effectiveLight.type) {
+          LightType.DIRECTIONAL -> Triple(sunLightHelperPosBuf, sunLightHelperColBuf, sunLightHelperVertCount)
+          LightType.SPOT -> Triple(spotLightHelperPosBuf, spotLightHelperColBuf, spotLightHelperVertCount)
+          LightType.AREA -> Triple(areaLightHelperPosBuf, areaLightHelperColBuf, areaLightHelperVertCount)
+          LightType.POINT -> Triple(pointLightHelperPosBuf, pointLightHelperColBuf, pointLightHelperVertCount)
+        }
+        pBuf.position(0); cBuf.position(0)
+        GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
+        GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, cBuf)
+        GLES20.glDrawArrays(GLES20.GL_LINES, 0, count)
+      }
+    }
+
+    GLES20.glDisableVertexAttribArray(lPosLoc)
+    GLES20.glDisableVertexAttribArray(lColorLoc)
+    GLES20.glDisable(GLES20.GL_BLEND)
+  }
+
+  private fun getOrUploadMesh(prim: MeshPrimitive): GpuMesh {
+    meshCache[prim.id]?.let { return it }
+
+    val posBuf = floatBuffer(prim.positions)
+    val normBuf = floatBuffer(prim.normals)
+    val uvArr = prim.uvs ?: FloatArray(prim.vertexCount * 2)
+    val uvBuf = floatBuffer(uvArr)
+
+    val maxIndex = prim.indices.maxOrNull() ?: 0
+    val (shortBuf, intBuf) = if (maxIndex <= 65535) {
+      val s = ShortArray(prim.indices.size) { prim.indices[it].toShort() }
+      shortBuffer(s) to null
+    } else {
+      null to intBuffer(prim.indices)
+    }
+
+    val maxWireTris = 4500
+    val wireLines = ArrayList<Float>()
+    val triCount = prim.indices.size / 3
+    val step = if (triCount > maxWireTris) (triCount / maxWireTris) else 1
+    var t = 0
+    while (t < triCount) {
+      val i0 = prim.indices[t * 3] * 3
+      val i1 = prim.indices[t * 3 + 1] * 3
+      val i2 = prim.indices[t * 3 + 2] * 3
+      if (i0 + 2 < prim.positions.size && i1 + 2 < prim.positions.size && i2 + 2 < prim.positions.size) {
+        val x0 = prim.positions[i0]; val y0 = prim.positions[i0 + 1]; val z0 = prim.positions[i0 + 2]
+        val x1 = prim.positions[i1]; val y1 = prim.positions[i1 + 1]; val z1 = prim.positions[i1 + 2]
+        val x2 = prim.positions[i2]; val y2 = prim.positions[i2 + 1]; val z2 = prim.positions[i2 + 2]
+        wireLines.add(x0); wireLines.add(y0); wireLines.add(z0); wireLines.add(x1); wireLines.add(y1); wireLines.add(z1)
+        wireLines.add(x1); wireLines.add(y1); wireLines.add(z1); wireLines.add(x2); wireLines.add(y2); wireLines.add(z2)
+        wireLines.add(x2); wireLines.add(y2); wireLines.add(z2); wireLines.add(x0); wireLines.add(y0); wireLines.add(z0)
+      }
+      t += step
+    }
+
+    val mesh = GpuMesh(
+      posBuf = posBuf,
+      normBuf = normBuf,
+      uvBuf = uvBuf,
+      idxBufShort = shortBuf,
+      idxBufInt = intBuf,
+      indexCount = prim.indices.size,
+      wireBuf = floatBuffer(wireLines.toFloatArray()),
+      wireVertCount = wireLines.size / 3,
+    )
+    meshCache[prim.id] = mesh
+    return mesh
+  }
+
+  private fun getOrUploadTexture(id: String, bitmap: Bitmap, version: Int): Int {
+    val existing = textureCache[id]
+    if (existing != null && existing.version == version) return existing.glId
+
+    val glId = if (existing != null) {
+      existing.glId
+    } else {
+      val ids = IntArray(1)
+      GLES20.glGenTextures(1, ids, 0)
+      ids[0]
+    }
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, glId)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_REPEAT)
+    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_REPEAT)
+    if (!bitmap.isRecycled) {
+      GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+      GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+    }
+    textureCache[id] = CachedTex(glId, version)
+    return glId
+  }
+
+  private fun pruneUnusedCaches(scene: SceneData) {
+    val activePrimIds = HashSet<String>()
+    for (o in scene.objects) for (p in o.primitives) activePrimIds.add(p.id)
+    if (meshCache.size > activePrimIds.size + 12) {
+      meshCache.keys.retainAll(activePrimIds)
+    }
+    val activeTexIds = scene.textures.keys
+    val staleTex = textureCache.keys.filter { it !in activeTexIds }
+    if (staleTex.isNotEmpty()) {
+      val ids = staleTex.mapNotNull { textureCache.remove(it)?.glId }.toIntArray()
+      if (ids.isNotEmpty()) GLES20.glDeleteTextures(ids.size, ids, 0)
+    }
+  }
+
+  fun animateCameraTo(target: OrbitCameraState) {
+    targetCamera = target
+    cameraTransitionActive = true
+  }
+
+  fun setCameraImmediate(state: OrbitCameraState) {
+    currentCamera = state
+    targetCamera = state
+    cameraTransitionActive = false
+    onCameraChanged(state)
+  }
+
+  fun screenToRay(screenX: Float, screenY: Float): Ray? =
+    Mat4.screenPointToRay(screenX, screenY, viewportWidth.toFloat(), viewportHeight.toFloat(), lastInvViewProj)
+
+  fun hitTestGizmo(screenX: Float, screenY: Float): GizmoAxis {
+    val selId = selectedObjectId ?: return GizmoAxis.NONE
+    if (activeTool == TransformTool.SELECT || selectionMode != SelectionMode.OBJECT) return GizmoAxis.NONE
+    val ray = screenToRay(screenX, screenY) ?: return GizmoAxis.NONE
+    val scene = sceneData
+    if (scene.findObject(selId) == null) return GizmoAxis.NONE
+    val pivot = computeSelectionPivot(scene, selId, mutableMapOf())
+    return gizmoRenderer.hitTest(ray, pivot, currentCamera.eyePosition(), activeTool)
+  }
+
+  fun pickObject(screenX: Float, screenY: Float): String? {
+    val ray = screenToRay(screenX, screenY) ?: return null
+    val scene = sceneData
+    val cache = mutableMapOf<String, FloatArray>()
+    var bestId: String? = null
+    var bestDist = Float.MAX_VALUE
+
+    for (obj in scene.objects) {
+      if (!scene.isEffectivelyVisible(obj.id)) continue
+      if (obj.type == ObjectType.IMPORTED_ROOT || obj.type == ObjectType.EMPTY) continue
+      val localBox = obj.localBounds
+      if (!localBox.isValid) continue
+      val world = scene.worldMatrix(obj.id, cache)
+      val worldBox = localBox.transformed(world)
+      val hit = ray.intersectAABB(worldBox)
+      if (hit != null && hit < bestDist) {
+        bestDist = hit
+        bestId = obj.id
+      }
+    }
+    return bestId
+  }
+
+  fun pickVertex(screenX: Float, screenY: Float): Int? {
+    val sel = sceneData.findObject(selectedObjectId) ?: return null
+    val prim = sel.primitives.firstOrNull() ?: return null
+    val world = sceneData.worldMatrix(sel.id)
+    val mvp = Mat4.multiply(lastViewProj, world)
+    var bestIdx: Int? = null
+    var bestDist = 52f
+    for (v in 0 until prim.vertexCount) {
+      val b = v * 3
+      val pt = Mat4.projectToScreen(
+        Vec3(prim.positions[b], prim.positions[b + 1], prim.positions[b + 2]),
+        mvp, viewportWidth.toFloat(), viewportHeight.toFloat(),
+      ) ?: continue
+      val d = hypot(pt.first - screenX, pt.second - screenY)
+      if (d < bestDist) {
+        bestDist = d
+        bestIdx = v
+      }
+    }
+    return bestIdx
+  }
+
+  fun pickEdge(screenX: Float, screenY: Float): EdgeKey? {
+    val sel = sceneData.findObject(selectedObjectId) ?: return null
+    val prim = sel.primitives.firstOrNull() ?: return null
+    val world = sceneData.worldMatrix(sel.id)
+    val mvp = Mat4.multiply(lastViewProj, world)
+    var bestEdge: EdgeKey? = null
+    var bestDist = 42f
+    for (e in prim.uniqueEdges()) {
+      val a = e.a * 3; val b = e.b * 3
+      val p0 = Mat4.projectToScreen(Vec3(prim.positions[a], prim.positions[a + 1], prim.positions[a + 2]), mvp, viewportWidth.toFloat(), viewportHeight.toFloat()) ?: continue
+      val p1 = Mat4.projectToScreen(Vec3(prim.positions[b], prim.positions[b + 1], prim.positions[b + 2]), mvp, viewportWidth.toFloat(), viewportHeight.toFloat()) ?: continue
+      val d = pointToSegDist2D(screenX, screenY, p0.first, p0.second, p1.first, p1.second)
+      if (d < bestDist) {
+        bestDist = d
+        bestEdge = e
+      }
+    }
+    return bestEdge
+  }
+
+  fun pickFace(screenX: Float, screenY: Float): Int? {
+    val sel = sceneData.findObject(selectedObjectId) ?: return null
+    val prim = sel.primitives.firstOrNull() ?: return null
+    val ray = screenToRay(screenX, screenY) ?: return null
+    val world = sceneData.worldMatrix(sel.id)
+    return MeshEditor.pickTriangleFace(ray, prim, world)
+  }
+
+  data class MeshRayHit(val objectId: String, val worldPoint: Vec3, val localPoint: Vec3, val localNormal: Vec3)
+
+  fun pickSelectedMeshHit(screenX: Float, screenY: Float): MeshRayHit? {
+    val sel = sceneData.findObject(selectedObjectId) ?: return null
+    val prim = sel.primitives.firstOrNull() ?: return null
+    val ray = screenToRay(screenX, screenY) ?: return null
+    val world = sceneData.worldMatrix(sel.id)
+    val invWorld = Mat4.invert(world) ?: return null
+    val faceIdx = MeshEditor.pickTriangleFace(ray, prim, world) ?: return null
+    if (faceIdx * 3 + 2 >= prim.indices.size) return null
+    val i0 = prim.indices[faceIdx * 3]
+    val i1 = prim.indices[faceIdx * 3 + 1]
+    val i2 = prim.indices[faceIdx * 3 + 2]
+    val p0 = Vec3(prim.positions[i0 * 3], prim.positions[i0 * 3 + 1], prim.positions[i0 * 3 + 2])
+    val p1 = Vec3(prim.positions[i1 * 3], prim.positions[i1 * 3 + 1], prim.positions[i1 * 3 + 2])
+    val p2 = Vec3(prim.positions[i2 * 3], prim.positions[i2 * 3 + 1], prim.positions[i2 * 3 + 2])
+    val localCenter = (p0 + p1 + p2) / 3f
+    val localNorm = (p1 - p0).cross(p2 - p0).normalized().let { if (it.lengthSq() < 1e-6f) Vec3.UP else it }
+    val worldPt = Mat4.transformPoint(world, localCenter)
+    // Intersect ray with plane through worldPt to get exact touch hit point on surface
+    val worldNorm = Mat4.transformDirection(world, localNorm).normalized()
+    val denom = ray.direction.dot(worldNorm)
+    val hitWorld = if (abs(denom) > 1e-4f) {
+      val t = (worldPt - ray.origin).dot(worldNorm) / denom
+      if (t > 0f) ray.origin + ray.direction * t else worldPt
+    } else worldPt
+    val hitLocal = Mat4.transformPoint(invWorld, hitWorld)
+    return MeshRayHit(sel.id, hitWorld, hitLocal, localNorm)
+  }
+
+  private fun pointToSegDist2D(px: Float, py: Float, x0: Float, y0: Float, x1: Float, y1: Float): Float {
+    val dx = x1 - x0; val dy = y1 - y0
+    val lenSq = dx * dx + dy * dy
+    if (lenSq < 1e-4f) return hypot(px - x0, py - y0)
+    val t = (((px - x0) * dx + (py - y0) * dy) / lenSq).coerceIn(0f, 1f)
+    return hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+  }
+
+  private fun computeSelectionPivot(scene: SceneData, objectId: String, cache: MutableMap<String, FloatArray>): Vec3 =
+    Mat4.decomposeTranslation(scene.worldMatrix(objectId, cache))
+
+  private fun buildFloorGridAndAxes() {
+    val extent = 14
+    val pos = ArrayList<Float>()
+    val col = ArrayList<Float>()
+    for (i in -extent..extent) {
+      if (i == 0) continue
+      val isMajor = i % 5 == 0
+      val fade = (1f - (abs(i).toFloat() / (extent + 2f))).coerceIn(0.15f, 1f)
+      val c = if (isMajor) 0.42f else 0.28f
+      val a = (if (isMajor) 0.56f else 0.28f) * fade
+      val f = i.toFloat()
+      pos.addAll(listOf(f, 0f, -extent.toFloat(), f, 0f, extent.toFloat()))
+      col.addAll(listOf(c, c + 0.02f, c + 0.05f, a, c, c + 0.02f, c + 0.05f, a))
+      pos.addAll(listOf(-extent.toFloat(), 0f, f, extent.toFloat(), 0f, f))
+      col.addAll(listOf(c, c + 0.02f, c + 0.05f, a, c, c + 0.02f, c + 0.05f, a))
+    }
+    gridPosBuf = floatBuffer(pos.toFloatArray())
+    gridColBuf = floatBuffer(col.toFloatArray())
+    gridVertCount = pos.size / 3
+
+    val axPos = floatArrayOf(
+      -extent.toFloat(), 0.002f, 0f, extent.toFloat(), 0.002f, 0f,
+      0f, 0.002f, -extent.toFloat(), 0f, 0.002f, extent.toFloat(),
+      0f, 0f, 0f, 0f, 3.2f, 0f,
+    )
+    val axCol = floatArrayOf(
+      0.91f, 0.31f, 0.36f, 0.85f, 0.91f, 0.31f, 0.36f, 0.85f,
+      0.29f, 0.56f, 0.96f, 0.85f, 0.29f, 0.56f, 0.96f, 0.85f,
+      0.27f, 0.77f, 0.49f, 0.72f, 0.27f, 0.77f, 0.49f, 0.08f,
+    )
+    axisPosBuf = floatBuffer(axPos)
+    axisColBuf = floatBuffer(axCol)
+    axisVertCount = 6
+  }
+
+  private fun buildHelpers() {
+    fun buildWire(block: (seg: (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float) -> Unit) -> Unit): Triple<FloatBuffer, FloatBuffer, Int> {
+      val p = ArrayList<Float>()
+      val c = ArrayList<Float>()
+      block { x0, y0, z0, x1, y1, z1, r, g, b, a ->
+        p.addAll(listOf(x0, y0, z0, x1, y1, z1))
+        c.addAll(listOf(r, g, b, a, r, g, b, a))
+      }
+      return Triple(floatBuffer(p.toFloatArray()), floatBuffer(c.toFloatArray()), p.size / 3)
+    }
+
+    // Camera frustum helper
+    val cam = buildWire { seg ->
+      val w = 0.42f; val h = 0.28f; val d = -0.68f
+      seg(0f, 0f, 0f, -w, -h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg(0f, 0f, 0f,  w, -h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg(0f, 0f, 0f,  w,  h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg(0f, 0f, 0f, -w,  h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg(-w, -h, d,  w, -h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg( w, -h, d,  w,  h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg( w,  h, d, -w,  h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg(-w,  h, d, -w, -h, d, 0.88f, 0.90f, 0.95f, 0.9f)
+      seg(-0.18f, h + 0.05f, d, 0.18f, h + 0.05f, d, 0.96f, 0.49f, 0.20f, 1f)
+      seg(-0.18f, h + 0.05f, d, 0f, h + 0.24f, d, 0.96f, 0.49f, 0.20f, 1f)
+      seg( 0.18f, h + 0.05f, d, 0f, h + 0.24f, d, 0.96f, 0.49f, 0.20f, 1f)
+    }
+    cameraHelperPosBuf = cam.first; cameraHelperColBuf = cam.second; cameraHelperVertCount = cam.third
+
+    // Point light helper (rings + rays)
+    val pt = buildWire { seg ->
+      val r = 0.22f
+      for (i in 0 until 16) {
+        val a0 = (i.toFloat() / 16) * 2f * PI.toFloat()
+        val a1 = ((i + 1).toFloat() / 16) * 2f * PI.toFloat()
+        seg(cos(a0) * r, 0f, sin(a0) * r, cos(a1) * r, 0f, sin(a1) * r, 1f, 0.84f, 0.36f, 0.95f)
+        seg(cos(a0) * r, sin(a0) * r, 0f, cos(a1) * r, sin(a1) * r, 0f, 1f, 0.84f, 0.36f, 0.65f)
+      }
+      arrayOf(Vec3(1f, 0f, 0f), Vec3(-1f, 0f, 0f), Vec3(0f, 1f, 0f), Vec3(0f, -1f, 0f), Vec3(0f, 0f, 1f), Vec3(0f, 0f, -1f)).forEach { d ->
+        seg(d.x * 0.28f, d.y * 0.28f, d.z * 0.28f, d.x * 0.50f, d.y * 0.50f, d.z * 0.50f, 1f, 0.84f, 0.36f, 0.85f)
+      }
+    }
+    pointLightHelperPosBuf = pt.first; pointLightHelperColBuf = pt.second; pointLightHelperVertCount = pt.third
+
+    // Directional / Sun light helper (disc + parallel direction rays)
+    val sun = buildWire { seg ->
+      val r = 0.25f
+      for (i in 0 until 16) {
+        val a0 = (i.toFloat() / 16) * 2f * PI.toFloat()
+        val a1 = ((i + 1).toFloat() / 16) * 2f * PI.toFloat()
+        seg(cos(a0) * r, sin(a0) * r, 0f, cos(a1) * r, sin(a1) * r, 0f, 1f, 0.88f, 0.38f, 0.95f)
+      }
+      listOf(0f to 0f, 0.16f to 0.16f, -0.16f to 0.16f, 0.16f to -0.16f, -0.16f to -0.16f).forEach { (ox, oy) ->
+        seg(ox, oy, 0f, ox, oy, -0.95f, 1f, 0.78f, 0.28f, 0.85f)
+      }
+    }
+    sunLightHelperPosBuf = sun.first; sunLightHelperColBuf = sun.second; sunLightHelperVertCount = sun.third
+
+    // Spot light helper (cone)
+    val spot = buildWire { seg ->
+      val r = 0.42f; val z = -0.85f
+      for (i in 0 until 16) {
+        val a0 = (i.toFloat() / 16) * 2f * PI.toFloat()
+        val a1 = ((i + 1).toFloat() / 16) * 2f * PI.toFloat()
+        seg(cos(a0) * r, sin(a0) * r, z, cos(a1) * r, sin(a1) * r, z, 1f, 0.84f, 0.36f, 0.92f)
+        if (i % 4 == 0) seg(0f, 0f, 0f, cos(a0) * r, sin(a0) * r, z, 1f, 0.84f, 0.36f, 0.78f)
+      }
+    }
+    spotLightHelperPosBuf = spot.first; spotLightHelperColBuf = spot.second; spotLightHelperVertCount = spot.third
+
+    // Area light helper (softbox rectangle + aim line)
+    val area = buildWire { seg ->
+      val w = 0.45f; val h = 0.32f
+      seg(-w, -h, 0f, w, -h, 0f, 0.98f, 0.88f, 0.56f, 0.95f)
+      seg(w, -h, 0f, w, h, 0f, 0.98f, 0.88f, 0.56f, 0.95f)
+      seg(w, h, 0f, -w, h, 0f, 0.98f, 0.88f, 0.56f, 0.95f)
+      seg(-w, h, 0f, -w, -h, 0f, 0.98f, 0.88f, 0.56f, 0.95f)
+      seg(-w, -h, 0f, w, h, 0f, 0.98f, 0.88f, 0.56f, 0.45f)
+      seg(w, -h, 0f, -w, h, 0f, 0.98f, 0.88f, 0.56f, 0.45f)
+      seg(0f, 0f, 0f, 0f, 0f, -0.75f, 1f, 0.75f, 0.25f, 0.9f)
+    }
+    areaLightHelperPosBuf = area.first; areaLightHelperColBuf = area.second; areaLightHelperVertCount = area.third
+  }
+
+  private fun computeNormalMatrix(model: FloatArray, out: FloatArray) {
+    val inv = FloatArray(16)
+    if (Matrix.invertM(inv, 0, model, 0)) {
+      out[0] = inv[0]; out[1] = inv[4]; out[2] = inv[8]
+      out[3] = inv[1]; out[4] = inv[5]; out[5] = inv[9]
+      out[6] = inv[2]; out[7] = inv[6]; out[8] = inv[10]
+    } else {
+      out[0] = model[0]; out[1] = model[1]; out[2] = model[2]
+      out[3] = model[4]; out[4] = model[5]; out[5] = model[6]
+      out[6] = model[8]; out[7] = model[9]; out[8] = model[10]
+    }
+  }
+
+  private fun lerpAngle(a: Float, b: Float, t: Float): Float = a + angleDiff(a, b) * t
+  private fun angleDiff(a: Float, b: Float): Float {
+    var d = (b - a) % 360f
+    if (d > 180f) d -= 360f
+    if (d < -180f) d += 360f
+    return d
+  }
+
+  private fun floatBuffer(arr: FloatArray): FloatBuffer =
+    ByteBuffer.allocateDirect(arr.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(arr); position(0) }
+
+  private fun shortBuffer(arr: ShortArray): ShortBuffer =
+    ByteBuffer.allocateDirect(arr.size * 2).order(ByteOrder.nativeOrder()).asShortBuffer().apply { put(arr); position(0) }
+
+  private fun intBuffer(arr: IntArray): IntBuffer =
+    ByteBuffer.allocateDirect(arr.size * 4).order(ByteOrder.nativeOrder()).asIntBuffer().apply { put(arr); position(0) }
+}

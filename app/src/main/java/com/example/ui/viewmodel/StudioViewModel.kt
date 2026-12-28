@@ -1,0 +1,3338 @@
+package com.example.ui.viewmodel
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.engine.gltf.GltfImportResult
+import com.example.engine.gltf.GltfLoader
+import com.example.engine.math.AABB
+import com.example.engine.math.Quat
+import com.example.engine.math.Vec3
+import com.example.engine.modeling.MeshEditor
+import com.example.engine.scene.AlphaMode
+import com.example.engine.scene.AnimationClip
+import com.example.engine.scene.AnimationInterpolation
+import com.example.engine.scene.AnimationPath
+import com.example.engine.scene.AnimationTrack
+import com.example.engine.scene.CameraPreset
+import com.example.engine.scene.EdgeKey
+import com.example.engine.scene.GizmoAxis
+import com.example.engine.scene.MaterialData
+import com.example.engine.scene.ObjectType
+import com.example.engine.scene.OrbitCameraState
+import com.example.engine.scene.PrimitiveGeometry
+import com.example.engine.scene.PrimitiveKind
+import com.example.engine.scene.SceneData
+import com.example.engine.scene.SceneObject
+import com.example.engine.scene.SelectionMode
+import com.example.engine.scene.ShadingMode
+import com.example.engine.scene.TextureAsset
+import com.example.engine.scene.Transform
+import com.example.engine.scene.TransformTool
+import com.example.engine.scene.ViewportSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+import android.content.Intent
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import com.example.engine.render.DeviceRenderCapabilities
+import com.example.engine.render.ExportProgress
+import com.example.engine.render.ExportResult
+import com.example.engine.render.OffscreenRenderEngine
+import com.example.engine.render.RenderConfig
+import com.example.engine.render.RenderProgress
+import com.example.engine.render.VideoExportConfig
+import com.example.engine.render.VideoExportEngine
+import com.example.engine.scene.CameraProjectionType
+import com.example.engine.scene.CameraSettings
+import com.example.engine.scene.LightSettings
+import com.example.engine.scene.LightType
+import com.example.engine.scene.SceneEvaluator
+import kotlinx.coroutines.CancellationException
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import com.example.engine.nodes.NodeConnection
+import com.example.engine.nodes.NodeEvalResult
+import com.example.engine.nodes.NodeGraph
+import com.example.engine.nodes.NodeGraphEngine
+import com.example.engine.nodes.NodeType
+import com.example.engine.nodes.ShaderNode
+import com.example.engine.physics.PhysicsBodySettings
+import com.example.engine.physics.PhysicsBodyType
+import com.example.engine.physics.PhysicsWorld
+import com.example.engine.physics.PhysicsWorldSettings
+import com.example.engine.rig.RigSettings
+import com.example.engine.rig.RiggingEngine
+import com.example.engine.sculpt.SculptEngine
+import com.example.engine.sculpt.SculptSettings
+import com.example.engine.vfx.VfxRenderBuffer
+import com.example.engine.vfx.VfxSettings
+import com.example.engine.vfx.VfxSystem
+import com.example.engine.ai3d.Ai3DGeneratedAsset
+import com.example.engine.ai3d.Ai3DGenerationRequest
+import com.example.engine.ai3d.Ai3DGeneratorEngine
+import com.example.engine.ai3d.Ai3DJobState
+import com.example.engine.ai3d.Ai3DJobStatus
+import com.example.engine.assets.AssetCategory
+import com.example.engine.assets.AssetEntry
+import com.example.engine.assets.AssetLibraryEngine
+import com.example.engine.compositor.CompConnection
+import com.example.engine.compositor.CompGraph
+import com.example.engine.compositor.CompNode
+import com.example.engine.compositor.CompNodeType
+import com.example.engine.compositor.CompositorEngine
+import com.example.engine.render.ExportFormat
+import com.example.engine.scene.SavedProjectMeta
+import com.example.engine.scene.SceneCollection
+import com.example.engine.scene.SceneManager
+import com.example.engine.scene.SceneProjectBundle
+import com.example.engine.scene.StudioSceneSlot
+import com.example.engine.video.MediaTrackType
+import com.example.engine.video.SequenceProject
+import com.example.engine.video.VideoEffectType
+import com.example.engine.video.VideoSequenceEngine
+import com.example.engine.video.VideoSequenceExporter
+import com.example.engine.video.VideoTransitionType
+import com.example.engine.mocap.MocapTake
+import com.example.engine.mocap.MotionCaptureEngine
+import com.example.engine.mocap.SavedMocapMeta
+import com.example.engine.scene.AutoSaveInterval
+import com.example.engine.scene.IntegrityReport
+import com.example.engine.scene.ProjectRecoveryManager
+import com.example.engine.scene.ProjectVersionMeta
+import com.example.engine.scene.RecoverySnapshotInfo
+import com.example.engine.scene.StorageUsageSummary
+import okhttp3.Call
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.tan
+
+enum class InspectorTab {
+  OUTLINER,
+  EDIT,
+  SCULPT,
+  RIG,
+  MATERIAL,
+  PHYSICS,
+  VFX,
+  CAMERA_LIGHT,
+  ANIMATION,
+}
+
+data class StudioUiState(
+  val projectName: String = "Untitled Scene",
+  val sceneData: SceneData = PrimitiveGeometry.createDefaultScene(),
+  val selectedObjectId: String? = "obj_default_cube",
+  val selectedObjectIds: Set<String> = setOf("obj_default_cube"),
+  val isMultiSelectMode: Boolean = false,
+  val selectionMode: SelectionMode = SelectionMode.OBJECT,
+  val selectedVertices: Set<Int> = emptySet(),
+  val selectedEdges: Set<EdgeKey> = emptySet(),
+  val selectedFaces: Set<Int> = emptySet(),
+  val activeTool: TransformTool = TransformTool.MOVE,
+  val activeGizmoAxis: GizmoAxis = GizmoAxis.NONE,
+  val activeMaterialId: String? = "mat_default_cube",
+  val settings: ViewportSettings = ViewportSettings(),
+  val cameraState: OrbitCameraState = OrbitCameraState.DEFAULT,
+  val cameraCommand: Pair<Long, OrbitCameraState>? = null,
+  val canUndo: Boolean = false,
+  val canRedo: Boolean = false,
+  val isInspectorOpen: Boolean = false,
+  val inspectorTab: InspectorTab = InspectorTab.OUTLINER,
+  val isTimelineOpen: Boolean = false,
+  val isPlaying: Boolean = false,
+  val currentFrame: Float = 0f,
+  val startFrame: Int = 0,
+  val endFrame: Int = 120,
+  val timelineFps: Int = 24,
+  val playbackSpeed: Float = 1.0f,
+  val isLooping: Boolean = true,
+  val activeClipId: String? = null,
+  val renderFps: Int = 60,
+  val isImporting: Boolean = false,
+  val statusBanner: String? = null,
+  val errorDialogMessage: String? = null,
+  val showSettingsSheet: Boolean = false,
+  val showAddMeshSheet: Boolean = false,
+  val showRenameProjectDialog: Boolean = false,
+  val paintTargetTextureId: String? = null,
+  // Step 8 & 9 Render & Export state
+  val showRenderExportSheet: Boolean = false,
+  val deviceCapabilities: DeviceRenderCapabilities = DeviceRenderCapabilities(4096, 2048, 4096, true, false, false),
+  val renderConfig: RenderConfig = RenderConfig(),
+  val exportConfig: VideoExportConfig = VideoExportConfig(),
+  val isRendering: Boolean = false,
+  val renderProgress: RenderProgress? = null,
+  val renderedBitmap: Bitmap? = null,
+  val isExporting: Boolean = false,
+  val exportProgress: ExportProgress? = null,
+  val exportResult: ExportResult? = null,
+  val exportError: String? = null,
+  val exportAudioFileName: String? = null,
+  // Steps 11-15 Advanced Upgrade 2.0 state
+  val sculptSettings: SculptSettings = SculptSettings(),
+  val rigSettings: RigSettings = RigSettings(),
+  val hasSavedRig: Boolean = false,
+  val physicsWorld: PhysicsWorldSettings = PhysicsWorldSettings(),
+  val physicsBodies: Map<String, PhysicsBodySettings> = emptyMap(),
+  val vfxSettings: VfxSettings = VfxSettings(),
+  val vfxBuffer: VfxRenderBuffer? = null,
+  val showNodeEditor: Boolean = false,
+  val nodeGraph: NodeGraph = NodeGraph(),
+  val nodeEvalResult: NodeEvalResult? = null,
+  val hasSavedNodeGraph: Boolean = false,
+  // Step 16 Video Sequence Editor
+  val showVideoEditor: Boolean = false,
+  val sequenceProject: SequenceProject = SequenceProject(),
+  val selectedSeqClipId: String? = null,
+  val isSeqPlaying: Boolean = false,
+  val isSeqExporting: Boolean = false,
+  val seqExportProgress: Float = 0f,
+  val seqExportMessage: String? = null,
+  val seqExportedFile: File? = null,
+  // Step 17 3D Asset Library
+  val showAssetLibrary: Boolean = false,
+  val assetEntries: List<AssetEntry> = emptyList(),
+  // Step 18 Compositing System
+  val showCompositor: Boolean = false,
+  val compGraph: CompGraph = CompGraph(),
+  val compPreviewBitmap: Bitmap? = null,
+  val hasSavedCompGraph: Boolean = false,
+  // Step 19 Advanced Scene Management
+  val showSceneManager: Boolean = false,
+  val activeSceneId: String = "scn_default",
+  val sceneSlots: List<StudioSceneSlot> = listOf(StudioSceneSlot(id = "scn_default", name = "Scene 1", sceneData = PrimitiveGeometry.createDefaultScene())),
+  val savedProjects: List<SavedProjectMeta> = emptyList(),
+  // Step 20 AI 3D Generator
+  val showAi3DGenerator: Boolean = false,
+  val ai3dRequest: Ai3DGenerationRequest = Ai3DGenerationRequest(),
+  val ai3dStatus: Ai3DJobStatus = Ai3DJobStatus(),
+  val ai3dGeneratedAsset: Ai3DGeneratedAsset? = null,
+  // Step 21 Motion Capture System
+  val showMotionCapture: Boolean = false,
+  val activeMocapTake: MocapTake? = null,
+  val savedMocapTakes: List<SavedMocapMeta> = emptyList(),
+  val mocapRetargetSummary: String? = null,
+  // Step 22 Advanced Save, Auto-Save & Recovery
+  val showRecoverySheet: Boolean = false,
+  val hasUnsavedChanges: Boolean = false,
+  val lastSavedAt: Long? = null,
+  val autoSaveInterval: AutoSaveInterval = AutoSaveInterval.TWO_MIN,
+  val projectVersions: List<ProjectVersionMeta> = emptyList(),
+  val storageSummary: StorageUsageSummary = StorageUsageSummary(0L, 0L, 0L, 0),
+  val lastIntegrityReport: IntegrityReport? = null,
+  val pendingRecoverySnapshot: RecoverySnapshotInfo? = null,
+) {
+  val activeSceneSlot: StudioSceneSlot?
+    get() = sceneSlots.firstOrNull { it.id == activeSceneId } ?: sceneSlots.firstOrNull()
+  val selectedObject: SceneObject?
+    get() = sceneData.findObject(selectedObjectId)
+
+  val activeMaterial: MaterialData?
+    get() = activeMaterialId?.let { sceneData.materials[it] }
+      ?: selectedObject?.let { it.materialId ?: it.primitives.firstOrNull()?.materialId }?.let { sceneData.materials[it] }
+      ?: sceneData.materials.values.firstOrNull()
+
+  val activeClip: AnimationClip?
+    get() = activeClipId?.let { id -> sceneData.animations.firstOrNull { it.id == id } }
+      ?: sceneData.animations.firstOrNull()
+
+  val totalFrames: Int get() = (endFrame - startFrame).coerceAtLeast(1)
+}
+
+class StudioViewModel : ViewModel() {
+  private val _uiState = MutableStateFlow(StudioUiState())
+  val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+  private val undoStack = ArrayDeque<SceneData>()
+  private val redoStack = ArrayDeque<SceneData>()
+  private val maxHistory = 40
+  private var gestureStartSnapshot: SceneData? = null
+  private var cameraCmdCounter = 0L
+  private var playbackJob: Job? = null
+  private var statusJob: Job? = null
+  private var renderJob: Job? = null
+  private var exportJob: Job? = null
+  private var simLoopJob: Job? = null
+  private val renderCancelled = AtomicBoolean(false)
+  private val exportCancelled = AtomicBoolean(false)
+  private val physicsWorldEngine = PhysicsWorld()
+  private val vfxSystemEngine = VfxSystem()
+  private var physicsResetSnapshot: SceneData? = null
+  private var rigPoseRestSnapshot: Map<String, Transform> = emptyMap()
+  private var savedRigJson: String? = null
+  private var savedNodeGraphJson: String? = null
+  private val nodeBaseMeshes = HashMap<String, com.example.engine.scene.MeshPrimitive>()
+  // Steps 16-20 runtime trackers
+  private var seqPlaybackJob: Job? = null
+  private var seqExportJob: Job? = null
+  private val seqExportCancelled = AtomicBoolean(false)
+  private var compSourceBitmap: Bitmap? = null
+  private var savedCompGraphJson: String? = null
+  private var ai3dJob: Job? = null
+  private val ai3dCancelled = AtomicBoolean(false)
+  private val ai3dActiveCall = AtomicReference<Call?>(null)
+  // Step 22 auto-save loop + context ref (applicationContext only, never Activity)
+  private var autoSaveJob: Job? = null
+  private var appContextRef: Context? = null
+
+  private fun pushUndoSnapshot(snapshot: SceneData) {
+    undoStack.addLast(snapshot)
+    while (undoStack.size > maxHistory) undoStack.removeFirst()
+    redoStack.clear()
+    syncHistoryFlags()
+    markDirty()
+  }
+
+  private fun markDirty() {
+    if (!_uiState.value.hasUnsavedChanges) {
+      _uiState.update { it.copy(hasUnsavedChanges = true) }
+    }
+    appContextRef?.let { ctx ->
+      viewModelScope.launch(Dispatchers.IO) { ProjectRecoveryManager.markSessionDirty(ctx) }
+    }
+  }
+
+  private fun syncHistoryFlags() {
+    _uiState.update { it.copy(canUndo = undoStack.isNotEmpty(), canRedo = redoStack.isNotEmpty()) }
+  }
+
+  fun undo() {
+    val prev = undoStack.removeLastOrNull() ?: return
+    redoStack.addLast(_uiState.value.sceneData)
+    _uiState.update { state ->
+      val nextSel = state.selectedObjectId?.takeIf { prev.findObject(it) != null }
+      val nextMulti = state.selectedObjectIds.filter { prev.findObject(it) != null }.toSet()
+      state.copy(
+        sceneData = prev,
+        selectedObjectId = nextSel,
+        selectedObjectIds = if (nextMulti.isNotEmpty()) nextMulti else setOfNotNull(nextSel),
+        selectedVertices = emptySet(),
+        selectedEdges = emptySet(),
+        selectedFaces = emptySet(),
+        canUndo = undoStack.isNotEmpty(),
+        canRedo = redoStack.isNotEmpty(),
+      )
+    }
+    showStatus("Undo")
+  }
+
+  fun redo() {
+    val next = redoStack.removeLastOrNull() ?: return
+    undoStack.addLast(_uiState.value.sceneData)
+    _uiState.update { state ->
+      val nextSel = state.selectedObjectId?.takeIf { next.findObject(it) != null }
+      val nextMulti = state.selectedObjectIds.filter { next.findObject(it) != null }.toSet()
+      state.copy(
+        sceneData = next,
+        selectedObjectId = nextSel,
+        selectedObjectIds = if (nextMulti.isNotEmpty()) nextMulti else setOfNotNull(nextSel),
+        selectedVertices = emptySet(),
+        selectedEdges = emptySet(),
+        selectedFaces = emptySet(),
+        canUndo = undoStack.isNotEmpty(),
+        canRedo = redoStack.isNotEmpty(),
+      )
+    }
+    showStatus("Redo")
+  }
+
+  fun setProjectName(name: String) {
+    val trimmed = name.trim().ifEmpty { "Untitled Scene" }
+    _uiState.update { it.copy(projectName = trimmed, showRenameProjectDialog = false) }
+  }
+
+  fun setTool(tool: TransformTool) {
+    _uiState.update { it.copy(activeTool = tool) }
+  }
+
+  fun toggleMultiSelectMode() {
+    _uiState.update {
+      val next = !it.isMultiSelectMode
+      it.copy(isMultiSelectMode = next)
+    }
+    showStatus(if (_uiState.value.isMultiSelectMode) "Multi-select ON" else "Multi-select OFF")
+  }
+
+  fun setSelectionMode(mode: SelectionMode) {
+    _uiState.update {
+      it.copy(
+        selectionMode = mode,
+        selectedVertices = emptySet(),
+        selectedEdges = emptySet(),
+        selectedFaces = emptySet(),
+      )
+    }
+  }
+
+  fun selectObject(objectId: String?) {
+    _uiState.update { state ->
+      if (objectId == null) {
+        if (state.isMultiSelectMode) state
+        else state.copy(selectedObjectId = null, selectedObjectIds = emptySet(), selectedVertices = emptySet(), selectedEdges = emptySet(), selectedFaces = emptySet())
+      } else {
+        val matId = state.sceneData.findObject(objectId)?.let { it.materialId ?: it.primitives.firstOrNull()?.materialId }
+        if (state.isMultiSelectMode) {
+          val nextSet = if (objectId in state.selectedObjectIds) state.selectedObjectIds - objectId else state.selectedObjectIds + objectId
+          val nextPrimary = nextSet.lastOrNull()
+          state.copy(
+            selectedObjectId = nextPrimary,
+            selectedObjectIds = nextSet,
+            activeMaterialId = matId ?: state.activeMaterialId,
+          )
+        } else {
+          state.copy(
+            selectedObjectId = objectId,
+            selectedObjectIds = setOf(objectId),
+            activeMaterialId = matId ?: state.activeMaterialId,
+            selectedVertices = emptySet(),
+            selectedEdges = emptySet(),
+            selectedFaces = emptySet(),
+          )
+        }
+      }
+    }
+  }
+
+  // Sub-object Selection (Vertex / Edge / Face)
+  fun toggleVertexSelection(vertexIdx: Int) {
+    _uiState.update { s ->
+      val next = if (vertexIdx in s.selectedVertices) s.selectedVertices - vertexIdx else s.selectedVertices + vertexIdx
+      s.copy(selectedVertices = next)
+    }
+  }
+
+  fun toggleEdgeSelection(edge: EdgeKey) {
+    _uiState.update { s ->
+      val next = if (edge in s.selectedEdges) s.selectedEdges - edge else s.selectedEdges + edge
+      s.copy(selectedEdges = next)
+    }
+  }
+
+  fun toggleFaceSelection(faceIdx: Int) {
+    _uiState.update { s ->
+      val next = if (faceIdx in s.selectedFaces) s.selectedFaces - faceIdx else s.selectedFaces + faceIdx
+      s.copy(selectedFaces = next)
+    }
+  }
+
+  fun selectAllSubElements() {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    _uiState.update { s ->
+      when (s.selectionMode) {
+        SelectionMode.VERTEX -> s.copy(selectedVertices = (0 until prim.vertexCount).toSet())
+        SelectionMode.EDGE -> s.copy(selectedEdges = prim.uniqueEdges().toSet())
+        SelectionMode.FACE -> s.copy(selectedFaces = (0 until prim.triangleCount).toSet())
+        SelectionMode.OBJECT -> s.copy(
+          selectedObjectIds = s.sceneData.objects.filter { it.type == ObjectType.MESH }.map { it.id }.toSet()
+        )
+      }
+    }
+  }
+
+  fun clearSubSelection() {
+    _uiState.update { it.copy(selectedVertices = emptySet(), selectedEdges = emptySet(), selectedFaces = emptySet()) }
+  }
+
+  // STEP 4: Real Mesh Modeling Operations
+  fun extrudeSelected(distance: Float = 0.34f) {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: run {
+      showStatus("Select a mesh object to extrude")
+      return
+    }
+    pushUndoSnapshot(_uiState.value.sceneData)
+    val (newPrim, newFaces) = MeshEditor.extrudeFaces(prim, _uiState.value.selectedFaces, distance)
+    replaceObjectPrimaryPrimitive(obj.id, newPrim, newFaces)
+    showStatus("Extruded ${newFaces.size} faces")
+  }
+
+  fun insetSelected(amount: Float = 0.24f) {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: run {
+      showStatus("Select a mesh object to inset")
+      return
+    }
+    pushUndoSnapshot(_uiState.value.sceneData)
+    val (newPrim, newFaces) = MeshEditor.insetFaces(prim, _uiState.value.selectedFaces, amount)
+    replaceObjectPrimaryPrimitive(obj.id, newPrim, newFaces)
+    showStatus("Inset ${newFaces.size} faces")
+  }
+
+  fun bevelSelected(inset: Float = 0.16f, lift: Float = 0.12f) {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: run {
+      showStatus("Select a mesh object to bevel")
+      return
+    }
+    pushUndoSnapshot(_uiState.value.sceneData)
+    val (newPrim, newFaces) = MeshEditor.bevelFaces(prim, _uiState.value.selectedFaces, inset, lift)
+    replaceObjectPrimaryPrimitive(obj.id, newPrim, newFaces)
+    showStatus("Beveled ${newFaces.size} faces")
+  }
+
+  fun translateSubSelection(delta: Vec3) {
+    val s = _uiState.value
+    val obj = s.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val vertIndices = when (s.selectionMode) {
+      SelectionMode.VERTEX -> s.selectedVertices
+      SelectionMode.EDGE -> s.selectedEdges.flatMap { listOf(it.a, it.b) }.toSet()
+      SelectionMode.FACE -> s.selectedFaces.flatMap { f ->
+        if (f * 3 + 2 < prim.indices.size) listOf(prim.indices[f * 3], prim.indices[f * 3 + 1], prim.indices[f * 3 + 2])
+        else emptyList()
+      }.toSet()
+      SelectionMode.OBJECT -> return
+    }
+    if (vertIndices.isEmpty()) {
+      showStatus("Tap vertices, edges, or faces first")
+      return
+    }
+    pushUndoSnapshot(s.sceneData)
+    val nextPrim = MeshEditor.translateVertices(prim, vertIndices, delta)
+    replaceObjectPrimaryPrimitive(obj.id, nextPrim, s.selectedFaces)
+  }
+
+  private fun replaceObjectPrimaryPrimitive(objectId: String, newPrim: com.example.engine.scene.MeshPrimitive, newSelectedFaces: Set<Int>) {
+    _uiState.update { state ->
+      val updatedObjs = state.sceneData.objects.map { obj ->
+        if (obj.id == objectId) obj.copy(primitives = listOf(newPrim) + obj.primitives.drop(1)) else obj
+      }
+      state.copy(
+        sceneData = state.sceneData.copy(objects = updatedObjs),
+        selectedFaces = newSelectedFaces,
+      )
+    }
+  }
+
+  fun combineSelectedObjects() {
+    val state = _uiState.value
+    val result = MeshEditor.combineObjects(state.sceneData, state.selectedObjectIds)
+    if (result == null) {
+      showStatus("Enable Multi-Select and pick 2+ meshes to combine")
+      return
+    }
+    pushUndoSnapshot(state.sceneData)
+    val (nextScene, newId) = result
+    _uiState.update {
+      it.copy(
+        sceneData = nextScene,
+        selectedObjectId = newId,
+        selectedObjectIds = setOf(newId),
+        selectionMode = SelectionMode.OBJECT,
+        selectedFaces = emptySet(),
+        selectedEdges = emptySet(),
+        selectedVertices = emptySet(),
+      )
+    }
+    showStatus("Combined ${state.selectedObjectIds.size} meshes")
+  }
+
+  fun separateSelectedObject() {
+    val state = _uiState.value
+    val targetId = state.selectedObjectId ?: return
+    val result = MeshEditor.separateObject(state.sceneData, targetId, state.selectedFaces)
+    if (result == null) {
+      showStatus("Select faces or a multi-part mesh to separate")
+      return
+    }
+    pushUndoSnapshot(state.sceneData)
+    val (nextScene, newId) = result
+    _uiState.update {
+      it.copy(
+        sceneData = nextScene,
+        selectedObjectId = newId,
+        selectedObjectIds = setOf(newId),
+        selectedFaces = emptySet(),
+        selectedEdges = emptySet(),
+        selectedVertices = emptySet(),
+      )
+    }
+    showStatus("Separated mesh")
+  }
+
+  // STEP 5: Material & Texture Editor
+  fun selectActiveMaterial(materialId: String) {
+    _uiState.update { it.copy(activeMaterialId = materialId) }
+  }
+
+  fun createNewMaterial() {
+    val cur = _uiState.value.sceneData
+    pushUndoSnapshot(cur)
+    val idx = cur.materials.size + 1
+    val matId = "mat_${UUID.randomUUID().toString().take(8)}"
+    val mat = MaterialData(
+      id = matId,
+      name = "Material $idx",
+      baseColor = floatArrayOf(0.86f, 0.45f, 0.22f, 1.0f),
+      metallic = 0.25f,
+      roughness = 0.35f,
+    )
+    _uiState.update {
+      it.copy(
+        sceneData = cur.copy(materials = cur.materials + (matId to mat)),
+        activeMaterialId = matId,
+      )
+    }
+    showStatus("Created ${mat.name}")
+  }
+
+  fun assignMaterialToSelected(materialId: String) {
+    val cur = _uiState.value
+    val targetIds = if (cur.selectedObjectIds.isNotEmpty()) cur.selectedObjectIds else setOfNotNull(cur.selectedObjectId)
+    if (targetIds.isEmpty()) return
+    pushUndoSnapshot(cur.sceneData)
+    val updatedObjs = cur.sceneData.objects.map { obj ->
+      if (obj.id in targetIds && obj.type == ObjectType.MESH) {
+        obj.copy(
+          materialId = materialId,
+          primitives = obj.primitives.map { it.copy(materialId = materialId) },
+        )
+      } else obj
+    }
+    _uiState.update { it.copy(sceneData = cur.sceneData.copy(objects = updatedObjs), activeMaterialId = materialId) }
+    showStatus("Assigned ${cur.sceneData.materials[materialId]?.name ?: "Material"}")
+  }
+
+  fun updateMaterialProperties(
+    materialId: String? = _uiState.value.activeMaterial?.id,
+    baseColor: FloatArray? = null,
+    metallic: Float? = null,
+    roughness: Float? = null,
+    opacity: Float? = null,
+    normalScale: Float? = null,
+    recordUndo: Boolean = false,
+  ) {
+    val id = materialId ?: return
+    val cur = _uiState.value.sceneData
+    val mat = cur.materials[id] ?: return
+    if (recordUndo) pushUndoSnapshot(cur)
+
+    val nextColor = (baseColor ?: mat.baseColor).copyOf()
+    if (opacity != null) nextColor[3] = opacity.coerceIn(0.05f, 1f)
+    val alphaMode = if (nextColor[3] < 0.99f) AlphaMode.BLEND else if (mat.alphaMode == AlphaMode.MASK) AlphaMode.MASK else AlphaMode.OPAQUE
+
+    val updated = mat.copy(
+      baseColor = nextColor,
+      metallic = metallic?.coerceIn(0f, 1f) ?: mat.metallic,
+      roughness = roughness?.coerceIn(0.04f, 1f) ?: mat.roughness,
+      normalScale = normalScale?.coerceIn(0f, 2f) ?: mat.normalScale,
+      alphaMode = alphaMode,
+    )
+    _uiState.update { it.copy(sceneData = cur.copy(materials = cur.materials + (id to updated))) }
+  }
+
+  fun importTextureForMaterial(context: Context, uri: Uri, isNormalMap: Boolean) {
+    val matId = _uiState.value.activeMaterial?.id ?: return
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val bitmap = withContext(Dispatchers.IO) {
+        try {
+          appCtx.contentResolver.openInputStream(uri)?.use { stream ->
+            val bytes = stream.readBytes()
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / sample > 1024) sample *= 2
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+              inSampleSize = sample
+              inPreferredConfig = Bitmap.Config.ARGB_8888
+            })
+          }
+        } catch (_: Exception) {
+          null
+        }
+      }
+      if (bitmap == null) {
+        showStatus("Failed to load texture image")
+        return@launch
+      }
+      val cur = _uiState.value.sceneData
+      val mat = cur.materials[matId] ?: return@launch
+      pushUndoSnapshot(cur)
+      val texId = "tex_${UUID.randomUUID().toString().take(8)}"
+      val asset = TextureAsset(id = texId, name = if (isNormalMap) "Normal Map" else "Albedo Texture", bitmap = bitmap)
+      val updatedMat = if (isNormalMap) mat.copy(normalTextureId = texId) else mat.copy(baseColorTextureId = texId)
+      _uiState.update {
+        it.copy(
+          sceneData = cur.copy(
+            textures = cur.textures + (texId to asset),
+            materials = cur.materials + (matId to updatedMat),
+          )
+        )
+      }
+      showStatus(if (isNormalMap) "Applied normal map" else "Applied texture")
+    }
+  }
+
+  fun removeTextureFromMaterial(isNormalMap: Boolean) {
+    val mat = _uiState.value.activeMaterial ?: return
+    val cur = _uiState.value.sceneData
+    pushUndoSnapshot(cur)
+    val updated = if (isNormalMap) mat.copy(normalTextureId = null) else mat.copy(baseColorTextureId = null)
+    _uiState.update { it.copy(sceneData = cur.copy(materials = cur.materials + (mat.id to updated))) }
+  }
+
+  fun openTexturePainter() {
+    val mat = _uiState.value.activeMaterial ?: return
+    val cur = _uiState.value.sceneData
+    val existing = mat.baseColorTextureId?.let { cur.textures[it] }
+    if (existing != null && existing.isEditableCopy) {
+      _uiState.update { it.copy(paintTargetTextureId = existing.id) }
+      return
+    }
+    // Clone imported texture or generate a fresh 512x512 canvas tinted with base color so originals stay preserved!
+    val bmp = if (existing != null && !existing.bitmap.isRecycled) {
+      existing.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+    } else {
+      val b = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
+      val c = Canvas(b)
+      val r = (mat.baseColor[0] * 255).roundToInt().coerceIn(0, 255)
+      val g = (mat.baseColor[1] * 255).roundToInt().coerceIn(0, 255)
+      val bl = (mat.baseColor[2] * 255).roundToInt().coerceIn(0, 255)
+      c.drawColor(Color.rgb(r, g, bl))
+      b
+    }
+    val texId = "tex_paint_${UUID.randomUUID().toString().take(8)}"
+    val asset = TextureAsset(id = texId, name = "${mat.name} Paint", bitmap = bmp, version = 1, isEditableCopy = true)
+    val updatedMat = mat.copy(baseColorTextureId = texId)
+    _uiState.update {
+      it.copy(
+        sceneData = cur.copy(
+          textures = cur.textures + (texId to asset),
+          materials = cur.materials + (mat.id to updatedMat),
+        ),
+        paintTargetTextureId = texId,
+      )
+    }
+  }
+
+  fun notifyTexturePainted(textureId: String) {
+    _uiState.update { state ->
+      val asset = state.sceneData.textures[textureId] ?: return@update state
+      state.copy(
+        sceneData = state.sceneData.copy(
+          textures = state.sceneData.textures + (textureId to asset.copy(version = asset.version + 1))
+        )
+      )
+    }
+  }
+
+  fun closeTexturePainter() {
+    _uiState.update { it.copy(paintTargetTextureId = null) }
+  }
+
+  // Camera & UI Toggles
+  fun onGizmoAxisChanged(axis: GizmoAxis) = _uiState.update { it.copy(activeGizmoAxis = axis) }
+  fun onCameraChanged(state: OrbitCameraState) = _uiState.update { it.copy(cameraState = state) }
+  fun onFpsUpdated(fps: Int) {
+    if (_uiState.value.renderFps != fps) _uiState.update { it.copy(renderFps = fps) }
+  }
+
+  fun toggleInspector(open: Boolean? = null, tab: InspectorTab? = null) {
+    _uiState.update { state ->
+      state.copy(isInspectorOpen = open ?: !state.isInspectorOpen, inspectorTab = tab ?: state.inspectorTab)
+    }
+  }
+
+  fun setInspectorTab(tab: InspectorTab) = _uiState.update { it.copy(inspectorTab = tab, isInspectorOpen = true) }
+  fun toggleTimeline(open: Boolean? = null) = _uiState.update { it.copy(isTimelineOpen = open ?: !it.isTimelineOpen) }
+  fun setShowSettingsSheet(show: Boolean) = _uiState.update { it.copy(showSettingsSheet = show) }
+  fun setShowAddMeshSheet(show: Boolean) = _uiState.update { it.copy(showAddMeshSheet = show) }
+  fun setShowRenameProjectDialog(show: Boolean) = _uiState.update { it.copy(showRenameProjectDialog = show) }
+  fun dismissError() = _uiState.update { it.copy(errorDialogMessage = null) }
+  fun updateSettings(transform: (ViewportSettings) -> ViewportSettings) = _uiState.update { it.copy(settings = transform(it.settings)) }
+  fun setShadingMode(mode: ShadingMode) = _uiState.update { it.copy(settings = it.settings.copy(shadingMode = mode)) }
+
+  fun applyCameraPreset(preset: CameraPreset) {
+    val cur = _uiState.value.cameraState
+    val next = when (preset) {
+      CameraPreset.PERSPECTIVE -> OrbitCameraState.DEFAULT.copy(target = cur.target, distance = cur.distance.coerceIn(3f, 12f))
+      CameraPreset.FRONT -> cur.copy(yawDeg = 0f, pitchDeg = 0f)
+      CameraPreset.BACK -> cur.copy(yawDeg = 180f, pitchDeg = 0f)
+      CameraPreset.RIGHT -> cur.copy(yawDeg = 90f, pitchDeg = 0f)
+      CameraPreset.LEFT -> cur.copy(yawDeg = -90f, pitchDeg = 0f)
+      CameraPreset.TOP -> cur.copy(yawDeg = 0f, pitchDeg = 86f)
+      CameraPreset.BOTTOM -> cur.copy(yawDeg = 0f, pitchDeg = -86f)
+    }
+    sendCameraCommand(next)
+  }
+
+  fun resetCamera() {
+    sendCameraCommand(OrbitCameraState.DEFAULT)
+    showStatus("Camera reset")
+  }
+
+  fun frameObject(objectId: String? = _uiState.value.selectedObjectId) {
+    val targetId = objectId ?: return
+    val bounds = _uiState.value.sceneData.worldBounds(targetId)
+    if (bounds.isValid) frameBounds(bounds)
+  }
+
+  private fun frameBounds(bounds: AABB) {
+    val center = bounds.center
+    val extent = max(bounds.maxExtent, 0.4f)
+    val fovRad = Math.toRadians(_uiState.value.cameraState.fovDeg.toDouble())
+    val dist = ((extent * 0.78f) / tan(fovRad * 0.5).toFloat()).coerceIn(1.4f, 120f)
+    sendCameraCommand(_uiState.value.cameraState.copy(target = center, distance = dist))
+  }
+
+  private fun sendCameraCommand(target: OrbitCameraState) {
+    cameraCmdCounter++
+    _uiState.update { it.copy(cameraCommand = cameraCmdCounter to target, cameraState = target) }
+  }
+
+  // Transform operations
+  fun beginTransformGesture() { gestureStartSnapshot = _uiState.value.sceneData }
+
+  fun updateObjectTransform(objectId: String, transform: Transform, recordUndoImmediately: Boolean = false) {
+    val before = _uiState.value.sceneData
+    if (recordUndoImmediately) pushUndoSnapshot(before)
+    _uiState.update { state ->
+      state.copy(
+        sceneData = state.sceneData.copy(
+          objects = state.sceneData.objects.map { if (it.id == objectId) it.copy(transform = transform) else it }
+        )
+      )
+    }
+  }
+
+  fun endTransformGesture() {
+    val start = gestureStartSnapshot
+    gestureStartSnapshot = null
+    if (start != null && start != _uiState.value.sceneData) pushUndoSnapshot(start)
+  }
+
+  fun resetSelectedTransform() {
+    val obj = _uiState.value.selectedObject ?: return
+    val defaultPos = if (obj.primitiveKind == PrimitiveKind.CUBE) Vec3(0f, 0.5f, 0f) else Vec3.ZERO
+    updateObjectTransform(obj.id, Transform(position = defaultPos), recordUndoImmediately = true)
+    showStatus("Transform reset")
+  }
+
+  fun renameObject(objectId: String, newName: String) {
+    val clean = newName.trim()
+    if (clean.isEmpty()) return
+    pushUndoSnapshot(_uiState.value.sceneData)
+    _uiState.update { state ->
+      state.copy(sceneData = state.sceneData.copy(objects = state.sceneData.objects.map { if (it.id == objectId) it.copy(name = clean) else it }))
+    }
+  }
+
+  fun toggleObjectVisibility(objectId: String) {
+    pushUndoSnapshot(_uiState.value.sceneData)
+    _uiState.update { state ->
+      state.copy(sceneData = state.sceneData.copy(objects = state.sceneData.objects.map { if (it.id == objectId) it.copy(visible = !it.visible) else it }))
+    }
+  }
+
+  fun addPrimitive(kind: PrimitiveKind) {
+    val current = _uiState.value.sceneData
+    pushUndoSnapshot(current)
+    val baseName = when (kind) {
+      PrimitiveKind.CUBE -> "Cube"
+      PrimitiveKind.SPHERE -> "Sphere"
+      PrimitiveKind.CYLINDER -> "Cylinder"
+      PrimitiveKind.CONE -> "Cone"
+      PrimitiveKind.TORUS -> "Torus"
+      PrimitiveKind.PLANE -> "Plane"
+    }
+    val count = current.objects.count { it.name.startsWith(baseName) }
+    val name = if (count == 0) baseName else "$baseName.${count.toString().padStart(3, '0')}"
+
+    val palette = listOf(
+      floatArrayOf(0.76f, 0.78f, 0.82f, 1f),
+      floatArrayOf(0.32f, 0.62f, 0.92f, 1f),
+      floatArrayOf(0.92f, 0.50f, 0.25f, 1f),
+      floatArrayOf(0.30f, 0.76f, 0.54f, 1f),
+      floatArrayOf(0.84f, 0.42f, 0.48f, 1f),
+    )
+    val color = palette[current.objects.size % palette.size]
+    val mat = MaterialData(
+      id = "mat_${UUID.randomUUID().toString().take(8)}",
+      name = "$name Mat",
+      baseColor = color,
+      metallic = 0.14f,
+      roughness = 0.42f,
+    )
+    val yOffset = when (kind) {
+      PrimitiveKind.PLANE -> 0.01f
+      PrimitiveKind.TORUS -> 0.25f
+      else -> 0.6f
+    }
+    val xOffset = if (current.objects.count { it.type == ObjectType.MESH } > 0) {
+      ((current.objects.count { it.type == ObjectType.MESH } % 5) - 2) * 0.9f
+    } else 0f
+
+    val obj = SceneObject(
+      id = "obj_${UUID.randomUUID().toString().take(8)}",
+      name = name,
+      type = ObjectType.MESH,
+      transform = Transform(position = Vec3(xOffset, yOffset, 0f)),
+      primitives = listOf(PrimitiveGeometry.createPrimitive(kind, mat.id)),
+      primitiveKind = kind,
+      materialId = mat.id,
+    )
+    _uiState.update {
+      it.copy(
+        sceneData = current.copy(objects = current.objects + obj, materials = current.materials + (mat.id to mat)),
+        selectedObjectId = obj.id,
+        selectedObjectIds = setOf(obj.id),
+        activeMaterialId = mat.id,
+        showAddMeshSheet = false,
+      )
+    }
+    showStatus("Added $name")
+  }
+
+  fun duplicateObject(objectId: String? = _uiState.value.selectedObjectId) {
+    val targetId = objectId ?: return
+    val current = _uiState.value.sceneData
+    val rootObj = current.findObject(targetId) ?: return
+    pushUndoSnapshot(current)
+
+    val subtree = current.subtreeIds(targetId)
+    val idMap = subtree.associateWith { "obj_${UUID.randomUUID().toString().take(8)}" }
+    val newObjects = current.objects
+      .filter { it.id in subtree }
+      .map { obj ->
+        val isRoot = obj.id == targetId
+        val newParent = if (isRoot) obj.parentId else idMap[obj.parentId]
+        val newPos = if (isRoot) obj.transform.position + Vec3(0.8f, 0f, 0.4f) else obj.transform.position
+        obj.copy(
+          id = idMap.getValue(obj.id),
+          name = if (isRoot) "${obj.name} Copy" else obj.name,
+          parentId = newParent,
+          transform = obj.transform.copy(position = newPos),
+          primitives = obj.primitives.map { it.copy(id = "prim_${UUID.randomUUID().toString().take(8)}") },
+        )
+      }
+
+    val newRootId = idMap.getValue(targetId)
+    _uiState.update {
+      it.copy(
+        sceneData = current.copy(objects = current.objects + newObjects),
+        selectedObjectId = newRootId,
+        selectedObjectIds = setOf(newRootId),
+      )
+    }
+    showStatus("Duplicated ${rootObj.name}")
+  }
+
+  fun deleteObject(objectId: String? = _uiState.value.selectedObjectId) {
+    val current = _uiState.value.sceneData
+    val seeds = if (objectId != null) setOf(objectId) else _uiState.value.selectedObjectIds
+    if (seeds.isEmpty()) return
+    pushUndoSnapshot(current)
+
+    val removeIds = mutableSetOf<String>()
+    for (seed in seeds) removeIds.addAll(current.subtreeIds(seed))
+
+    val remaining = current.objects.filterNot { it.id in removeIds }
+    val remainingAnims = current.animations.mapNotNull { clip ->
+      val tracks = clip.tracks.filterNot { it.targetObjectId in removeIds }
+      if (tracks.isEmpty()) null else clip.copy(tracks = tracks)
+    }
+    val nextScene = current.copy(objects = remaining, animations = remainingAnims)
+    val nextSel = remaining.firstOrNull { it.type == ObjectType.MESH || it.type == ObjectType.IMPORTED_ROOT }?.id
+
+    _uiState.update {
+      it.copy(
+        sceneData = nextScene,
+        selectedObjectId = nextSel,
+        selectedObjectIds = setOfNotNull(nextSel),
+        activeClipId = remainingAnims.firstOrNull()?.id,
+      )
+    }
+    showStatus("Deleted ${seeds.size} object(s)")
+  }
+
+  fun resetDefaultScene() {
+    stopAndResetPlayback()
+    pushUndoSnapshot(_uiState.value.sceneData)
+    val defaultScene = PrimitiveGeometry.createDefaultScene()
+    _uiState.update {
+      it.copy(
+        projectName = "Untitled Scene",
+        sceneData = defaultScene,
+        selectedObjectId = "obj_default_cube",
+        selectedObjectIds = setOf("obj_default_cube"),
+        activeMaterialId = "mat_default_cube",
+        selectionMode = SelectionMode.OBJECT,
+        selectedVertices = emptySet(),
+        selectedEdges = emptySet(),
+        selectedFaces = emptySet(),
+        activeClipId = null,
+        currentFrame = 0f,
+        startFrame = 0,
+        endFrame = 120,
+        showSettingsSheet = false,
+      )
+    }
+    resetCamera()
+    showStatus("Scene reset")
+  }
+
+  // Real GLB / GLTF import preserving skins, bones, materials, normal maps & animations
+  fun importModel(context: Context, uri: Uri) {
+    val appCtx = context.applicationContext
+    _uiState.update { it.copy(isImporting = true, errorDialogMessage = null) }
+    viewModelScope.launch {
+      val result = withContext(Dispatchers.IO) { GltfLoader.loadFromUri(appCtx, uri) }
+      when (result) {
+        is GltfImportResult.Error -> _uiState.update { it.copy(isImporting = false, errorDialogMessage = result.message) }
+        is GltfImportResult.Success -> {
+          val cur = _uiState.value.sceneData
+          pushUndoSnapshot(cur)
+          val nextScene = cur.copy(
+            objects = cur.objects + result.objects,
+            materials = cur.materials + result.materials,
+            textures = cur.textures + result.textures,
+            animations = cur.animations + result.animations,
+            skins = cur.skins + result.skins,
+          )
+          val firstClip = result.animations.firstOrNull()
+          val nextEnd = if (firstClip != null) max(30, (firstClip.durationSec * _uiState.value.timelineFps).roundToInt()) else _uiState.value.endFrame
+
+          _uiState.update {
+            it.copy(
+              isImporting = false,
+              sceneData = nextScene,
+              selectedObjectId = result.rootObjectId,
+              selectedObjectIds = setOf(result.rootObjectId),
+              activeMaterialId = result.materials.keys.firstOrNull() ?: it.activeMaterialId,
+              isInspectorOpen = true,
+              inspectorTab = if (result.animations.isNotEmpty() || result.skins.isNotEmpty()) InspectorTab.ANIMATION else InspectorTab.OUTLINER,
+              activeClipId = firstClip?.id ?: it.activeClipId,
+              startFrame = 0,
+              endFrame = nextEnd,
+              isTimelineOpen = if (firstClip != null) true else it.isTimelineOpen,
+            )
+          }
+          if (_uiState.value.settings.autoFrameImports && result.worldBounds.isValid) frameBounds(result.worldBounds)
+          val msg = buildString {
+            append("Imported ${result.fileName} (${result.triangleCount} tris")
+            if (result.textureCount > 0) append(", ${result.textureCount} tex")
+            if (result.skins.isNotEmpty()) append(", rigged")
+            if (result.animations.isNotEmpty()) append(", ${result.animations.size} anim")
+            append(")")
+          }
+          showStatus(msg)
+        }
+      }
+    }
+  }
+
+  // STEP 6: Character Animation, Keyframes, FPS, Speed, Start/End Frame
+  fun setActiveClip(clipId: String) {
+    val clip = _uiState.value.sceneData.animations.firstOrNull { it.id == clipId } ?: return
+    val endF = max(24, (clip.durationSec * _uiState.value.timelineFps).roundToInt())
+    _uiState.update { it.copy(activeClipId = clipId, startFrame = 0, endFrame = endF, currentFrame = 0f) }
+    evaluateAnimationAtFrame(0f)
+  }
+
+  fun setTimelineFps(fps: Int) {
+    val clamped = fps.coerceIn(6, 120)
+    _uiState.update { it.copy(timelineFps = clamped) }
+  }
+
+  fun setPlaybackSpeed(speed: Float) {
+    _uiState.update { it.copy(playbackSpeed = speed.coerceIn(0.1f, 4.0f)) }
+  }
+
+  fun setFrameRange(start: Int, end: Int) {
+    val s = start.coerceAtLeast(0)
+    val e = end.coerceAtLeast(s + 1)
+    _uiState.update {
+      it.copy(startFrame = s, endFrame = e, currentFrame = it.currentFrame.coerceIn(s.toFloat(), e.toFloat()))
+    }
+  }
+
+  fun addOrUpdateKeyframe() {
+    val state = _uiState.value
+    val obj = state.selectedObject ?: run {
+      showStatus("Select an object or bone to keyframe")
+      return
+    }
+    val cur = state.sceneData
+    pushUndoSnapshot(cur)
+    val timeSec = (state.currentFrame / state.timelineFps.coerceAtLeast(1)).coerceAtLeast(0f)
+
+    // Use active user clip or create one automatically
+    val existingClip = state.activeClip?.takeIf { it.isUserClip }
+      ?: cur.animations.firstOrNull { it.isUserClip }
+    val clipId = existingClip?.id ?: "clip_user_${UUID.randomUUID().toString().take(8)}"
+    val existingTracks = existingClip?.tracks?.toMutableList() ?: mutableListOf()
+
+    fun upsertTrack(path: AnimationPath, newVals: FloatArray) {
+      val idx = existingTracks.indexOfFirst { it.targetObjectId == obj.id && it.path == path }
+      if (idx < 0) {
+        existingTracks.add(
+          AnimationTrack(
+            targetObjectId = obj.id,
+            path = path,
+            interpolation = AnimationInterpolation.LINEAR,
+            times = floatArrayOf(timeSec),
+            values = newVals,
+          )
+        )
+      } else {
+        val tr = existingTracks[idx]
+        val comp = newVals.size
+        val pairs = tr.times.indices.map { i ->
+          tr.times[i] to tr.values.copyOfRange(i * comp, (i + 1) * comp)
+        }.toMutableList()
+        val match = pairs.indexOfFirst { abs(it.first - timeSec) < 0.02f }
+        if (match >= 0) pairs[match] = timeSec to newVals else pairs.add(timeSec to newVals)
+        pairs.sortBy { it.first }
+        val nextTimes = FloatArray(pairs.size) { pairs[it].first }
+        val nextVals = FloatArray(pairs.size * comp)
+        pairs.forEachIndexed { i, (_, v) -> v.copyInto(nextVals, i * comp) }
+        existingTracks[idx] = tr.copy(times = nextTimes, values = nextVals)
+      }
+    }
+
+    val p = obj.transform.position
+    val q = Quat.fromEulerDeg(obj.transform.rotationDeg)
+    val sc = obj.transform.scale
+    upsertTrack(AnimationPath.TRANSLATION, floatArrayOf(p.x, p.y, p.z))
+    upsertTrack(AnimationPath.ROTATION, floatArrayOf(q.x, q.y, q.z, q.w))
+    upsertTrack(AnimationPath.SCALE, floatArrayOf(sc.x, sc.y, sc.z))
+
+    val duration = max(state.endFrame.toFloat() / state.timelineFps, existingTracks.maxOfOrNull { it.times.lastOrNull() ?: 0f } ?: 1f)
+    val nextClip = AnimationClip(
+      id = clipId,
+      name = existingClip?.name ?: "Studio Animation",
+      durationSec = max(duration, 0.1f),
+      tracks = existingTracks,
+      isUserClip = true,
+    )
+    val nextAnims = if (existingClip != null) {
+      cur.animations.map { if (it.id == clipId) nextClip else it }
+    } else {
+      cur.animations + nextClip
+    }
+    _uiState.update {
+      it.copy(
+        sceneData = cur.copy(animations = nextAnims),
+        activeClipId = clipId,
+        isTimelineOpen = true,
+      )
+    }
+    showStatus("Keyframe saved at F${state.currentFrame.roundToInt()} (${obj.name})")
+  }
+
+  fun deleteKeyframeAtCurrentFrame() {
+    val state = _uiState.value
+    val obj = state.selectedObject ?: return
+    val clip = state.activeClip ?: return
+    val cur = state.sceneData
+    val timeSec = state.currentFrame / state.timelineFps.coerceAtLeast(1)
+    var removedCount = 0
+
+    val updatedTracks = clip.tracks.mapNotNull { tr ->
+      if (tr.targetObjectId != obj.id) return@mapNotNull tr
+      val comp = if (tr.path == AnimationPath.ROTATION) 4 else 3
+      val kept = tr.times.indices.filter { i ->
+        val keep = abs(tr.times[i] - timeSec) >= 0.08f
+        if (!keep) removedCount++
+        keep
+      }
+      if (kept.isEmpty()) null else {
+        val nt = FloatArray(kept.size) { tr.times[kept[it]] }
+        val nv = FloatArray(kept.size * comp)
+        kept.forEachIndexed { idx, oldI ->
+          tr.values.copyInto(nv, idx * comp, oldI * comp, (oldI + 1) * comp)
+        }
+        tr.copy(times = nt, values = nv)
+      }
+    }
+
+    if (removedCount == 0) {
+      showStatus("No keyframe at F${state.currentFrame.roundToInt()} for ${obj.name}")
+      return
+    }
+    pushUndoSnapshot(cur)
+    val nextAnims = if (updatedTracks.isEmpty()) {
+      cur.animations.filterNot { it.id == clip.id }
+    } else {
+      cur.animations.map { if (it.id == clip.id) clip.copy(tracks = updatedTracks) else it }
+    }
+    _uiState.update {
+      it.copy(sceneData = cur.copy(animations = nextAnims), activeClipId = nextAnims.firstOrNull()?.id)
+    }
+    showStatus("Deleted keyframe at F${state.currentFrame.roundToInt()}")
+  }
+
+  fun togglePlayback() {
+    if (_uiState.value.isPlaying) pausePlayback() else startPlayback()
+  }
+
+  private fun startPlayback() {
+    playbackJob?.cancel()
+    _uiState.update { it.copy(isPlaying = true) }
+    playbackJob = viewModelScope.launch {
+      var lastTime = System.nanoTime()
+      while (isActive && _uiState.value.isPlaying) {
+        delay(16L)
+        val now = System.nanoTime()
+        val dt = ((now - lastTime) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
+        lastTime = now
+        val s = _uiState.value
+        var nextFrame = s.currentFrame + dt * s.timelineFps * s.playbackSpeed
+        if (nextFrame >= s.endFrame) {
+          if (s.isLooping) {
+            val span = (s.endFrame - s.startFrame).coerceAtLeast(1)
+            nextFrame = s.startFrame + ((nextFrame - s.startFrame) % span)
+          } else {
+            nextFrame = s.endFrame.toFloat()
+            _uiState.update { it.copy(currentFrame = nextFrame, isPlaying = false) }
+            evaluateAnimationAtFrame(nextFrame)
+            break
+          }
+        }
+        _uiState.update { it.copy(currentFrame = nextFrame) }
+        evaluateAnimationAtFrame(nextFrame)
+      }
+    }
+  }
+
+  private fun pausePlayback() {
+    playbackJob?.cancel()
+    playbackJob = null
+    _uiState.update { it.copy(isPlaying = false) }
+  }
+
+  fun stopAndResetPlayback() {
+    pausePlayback()
+    scrubFrame(_uiState.value.startFrame.toFloat())
+  }
+
+  fun scrubFrame(frame: Float) {
+    val s = _uiState.value
+    val clamped = frame.coerceIn(s.startFrame.toFloat(), s.endFrame.toFloat())
+    _uiState.update { it.copy(currentFrame = clamped) }
+    evaluateAnimationAtFrame(clamped)
+  }
+
+  fun jumpToStart() { pausePlayback(); scrubFrame(_uiState.value.startFrame.toFloat()) }
+  fun jumpToEnd() { pausePlayback(); scrubFrame(_uiState.value.endFrame.toFloat()) }
+  fun toggleLoop() = _uiState.update { it.copy(isLooping = !it.isLooping) }
+
+  private fun evaluateAnimationAtFrame(frame: Float) {
+    val state = _uiState.value
+    val clip = state.activeClip ?: return
+    val nextScene = SceneEvaluator.evaluateAtFrame(state.sceneData, clip, frame, state.timelineFps)
+    _uiState.update { it.copy(sceneData = nextScene) }
+  }
+
+  // STEP 7: Professional Camera & Cinematic Lighting Management
+  fun addCamera() {
+    val cur = _uiState.value.sceneData
+    pushUndoSnapshot(cur)
+    val count = cur.cameras().size + 1
+    val id = "cam_${UUID.randomUUID().toString().take(8)}"
+    val camObj = SceneObject(
+      id = id,
+      name = "Camera $count",
+      type = ObjectType.CAMERA,
+      transform = Transform(position = Vec3(-3.2f, 2.2f, 4.4f), rotationDeg = Vec3(-20f, -34f, 0f)),
+      cameraSettings = CameraSettings(
+        projection = CameraProjectionType.PERSPECTIVE,
+        focalLengthMm = 50f,
+        fovDeg = CameraSettings.fovFromFocalLength(50f),
+        focusDistance = 5.4f,
+      ),
+    )
+    _uiState.update {
+      it.copy(
+        sceneData = cur.copy(objects = cur.objects + camObj),
+        selectedObjectId = id,
+        selectedObjectIds = setOf(id),
+        settings = it.settings.copy(activeCameraId = id),
+        inspectorTab = InspectorTab.CAMERA_LIGHT,
+        isInspectorOpen = true,
+      )
+    }
+    showStatus("Added ${camObj.name}")
+  }
+
+  fun switchCamera(cameraId: String, enterPreview: Boolean = true) {
+    val cam = _uiState.value.sceneData.findObject(cameraId) ?: return
+    _uiState.update {
+      it.copy(
+        selectedObjectId = cameraId,
+        selectedObjectIds = setOf(cameraId),
+        settings = it.settings.copy(activeCameraId = cameraId, useSceneCamera = enterPreview),
+      )
+    }
+    showStatus("Active camera: ${cam.name}")
+  }
+
+  fun toggleUseSceneCamera(enabled: Boolean) {
+    _uiState.update { it.copy(settings = it.settings.copy(useSceneCamera = enabled)) }
+    showStatus(if (enabled) "Viewing through scene camera" else "Free orbit camera")
+  }
+
+  fun updateCameraSettings(cameraId: String, settings: CameraSettings) {
+    val cur = _uiState.value.sceneData
+    val updated = cur.objects.map { if (it.id == cameraId) it.copy(cameraSettings = settings) else it }
+    _uiState.update { it.copy(sceneData = cur.copy(objects = updated)) }
+  }
+
+  fun addLight(type: LightType) {
+    val cur = _uiState.value.sceneData
+    pushUndoSnapshot(cur)
+    val count = cur.lights().size + 1
+    val id = "light_${UUID.randomUUID().toString().take(8)}"
+    val defaultPos = when (type) {
+      LightType.POINT -> Vec3(-2.6f, 2.8f, 2.2f)
+      LightType.DIRECTIONAL -> Vec3(3.5f, 5.2f, 2.5f)
+      LightType.SPOT -> Vec3(0.0f, 4.4f, 3.2f)
+      LightType.AREA -> Vec3(-3.0f, 2.4f, 2.0f)
+    }
+    val defaultRot = when (type) {
+      LightType.DIRECTIONAL -> Vec3(-46f, 35f, 0f)
+      LightType.SPOT -> Vec3(-48f, 0f, 0f)
+      LightType.AREA -> Vec3(-20f, -52f, 0f)
+      LightType.POINT -> Vec3.ZERO
+    }
+    val lightObj = SceneObject(
+      id = id,
+      name = "${type.label} $count",
+      type = ObjectType.LIGHT,
+      transform = Transform(position = defaultPos, rotationDeg = defaultRot),
+      lightSettings = LightSettings(
+        type = type,
+        colorRgb = when (type) {
+          LightType.POINT -> floatArrayOf(0.75f, 0.88f, 1.0f)
+          LightType.SPOT -> floatArrayOf(1.0f, 0.82f, 0.56f)
+          LightType.AREA -> floatArrayOf(0.96f, 0.98f, 1.0f)
+          LightType.DIRECTIONAL -> floatArrayOf(1.0f, 0.96f, 0.90f)
+        },
+        intensity = if (type == LightType.DIRECTIONAL) 1.5f else 2.0f,
+        castShadows = cur.lights().isEmpty(),
+      ),
+    )
+    _uiState.update {
+      it.copy(
+        sceneData = cur.copy(objects = cur.objects + lightObj),
+        selectedObjectId = id,
+        selectedObjectIds = setOf(id),
+        inspectorTab = InspectorTab.CAMERA_LIGHT,
+        isInspectorOpen = true,
+      )
+    }
+    showStatus("Added ${lightObj.name}")
+  }
+
+  fun updateLightSettings(lightId: String, settings: LightSettings) {
+    val cur = _uiState.value.sceneData
+    val updated = cur.objects.map { if (it.id == lightId) it.copy(lightSettings = settings) else it }
+    _uiState.update { it.copy(sceneData = cur.copy(objects = updated)) }
+  }
+
+  // STEP 8 & 9: Render Engine & Video Export
+  fun openRenderExportSheet(context: Context) {
+    val caps = DeviceRenderCapabilities.probe(context)
+    val s = _uiState.value
+    _uiState.update {
+      it.copy(
+        showRenderExportSheet = true,
+        deviceCapabilities = caps,
+        exportError = null,
+        exportConfig = it.exportConfig.copy(
+          startFrame = s.startFrame,
+          endFrame = minOf(s.endFrame, s.startFrame + 90),
+          fps = if (s.timelineFps in listOf(24, 30, 60)) s.timelineFps else 30,
+          useSceneCamera = s.settings.useSceneCamera,
+        ),
+        renderConfig = it.renderConfig.copy(
+          useSceneCamera = s.settings.useSceneCamera,
+          enableShadows = s.settings.shadowsEnabled,
+          enableAo = s.settings.aoEnabled,
+        ),
+      )
+    }
+  }
+
+  fun closeRenderExportSheet() {
+    if (_uiState.value.isRendering || _uiState.value.isExporting) return
+    _uiState.update { it.copy(showRenderExportSheet = false) }
+  }
+
+  fun updateRenderConfig(config: RenderConfig) {
+    _uiState.update { it.copy(renderConfig = config, exportError = null) }
+  }
+
+  fun updateExportConfig(config: VideoExportConfig) {
+    _uiState.update { it.copy(exportConfig = config, exportError = null) }
+  }
+
+  fun setExportAudioTrack(context: Context, uri: Uri) {
+    var name = "Audio Track"
+    try {
+      context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0)?.let { name = it }
+      }
+    } catch (_: Exception) {
+    }
+    _uiState.update { it.copy(exportConfig = it.exportConfig.copy(audioTrackUri = uri), exportAudioFileName = name) }
+  }
+
+  fun clearExportAudioTrack() {
+    _uiState.update { it.copy(exportConfig = it.exportConfig.copy(audioTrackUri = null), exportAudioFileName = null) }
+  }
+
+  fun startStillRender() {
+    val s = _uiState.value
+    if (s.isRendering || s.isExporting) return
+    renderCancelled.set(false)
+    pausePlayback()
+    _uiState.update { it.copy(isRendering = true, exportError = null, renderProgress = RenderProgress(0, s.renderConfig.samples, 0L, null)) }
+    renderJob = viewModelScope.launch {
+      val result = withContext(Dispatchers.Default) {
+        OffscreenRenderEngine.renderStill(
+          scene = s.sceneData,
+          activeClip = s.activeClip,
+          frame = s.currentFrame,
+          fps = s.timelineFps,
+          baseSettings = s.settings,
+          orbitCamera = s.cameraState,
+          config = s.renderConfig,
+          isCancelled = { renderCancelled.get() },
+          onProgress = { prog ->
+            _uiState.update { it.copy(renderProgress = prog) }
+          },
+        )
+      }
+      result.fold(
+        onSuccess = { bmp ->
+          _uiState.update { it.copy(isRendering = false, renderedBitmap = bmp, renderProgress = null) }
+          showStatus("Render complete (${bmp.width}×${bmp.height})")
+        },
+        onFailure = { err ->
+          val msg = if (err is CancellationException) "Render cancelled" else (err.message ?: "Render failed")
+          _uiState.update { it.copy(isRendering = false, renderProgress = null, exportError = if (err is CancellationException) null else msg) }
+          showStatus(msg)
+        },
+      )
+    }
+  }
+
+  fun cancelRender() {
+    renderCancelled.set(true)
+    renderJob?.cancel()
+  }
+
+  fun saveRenderedStill(context: Context) {
+    val bmp = _uiState.value.renderedBitmap ?: return
+    val name = _uiState.value.projectName
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { OffscreenRenderEngine.saveBitmapToGallery(appCtx, bmp, name) }
+      res.fold(
+        onSuccess = { showStatus(it) },
+        onFailure = { _uiState.update { s -> s.copy(exportError = "Save failed: ${it.message}") } },
+      )
+    }
+  }
+
+  fun shareRenderedStill(context: Context) {
+    val bmp = _uiState.value.renderedBitmap ?: return
+    val name = VideoExportEngine.sanitizeFileName(_uiState.value.projectName)
+    viewModelScope.launch {
+      val file = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val f = File(dir, "${name}_render_${System.currentTimeMillis()}.png")
+        FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        f
+      }
+      launchShareIntent(context, file, "image/png", "Share POLYFORGE 3D Render")
+    }
+  }
+
+  fun startVideoExport(context: Context) {
+    val s = _uiState.value
+    if (s.isRendering || s.isExporting) return
+    exportCancelled.set(false)
+    pausePlayback()
+    val appCtx = context.applicationContext
+    _uiState.update {
+      it.copy(
+        isExporting = true,
+        exportError = null,
+        exportResult = null,
+        exportProgress = ExportProgress(0, s.exportConfig.frameCount, "Preparing offscreen renderer…"),
+      )
+    }
+    exportJob = viewModelScope.launch {
+      val res = withContext(Dispatchers.Default) {
+        VideoExportEngine.export(
+          context = appCtx,
+          scene = s.sceneData,
+          activeClip = s.activeClip,
+          timelineFps = s.timelineFps,
+          projectName = s.projectName,
+          baseSettings = s.settings,
+          orbitCamera = s.cameraState,
+          config = s.exportConfig,
+          isCancelled = { exportCancelled.get() },
+          onProgress = { prog ->
+            _uiState.update { it.copy(exportProgress = prog) }
+          },
+        )
+      }
+      res.fold(
+        onSuccess = { out ->
+          _uiState.update { it.copy(isExporting = false, exportProgress = null, exportResult = out) }
+          showStatus("Exported ${out.format.label} (${out.frameCount}f)")
+        },
+        onFailure = { err ->
+          val msg = if (err is CancellationException) "Export cancelled" else (err.message ?: "Export failed")
+          _uiState.update { it.copy(isExporting = false, exportProgress = null, exportError = if (err is CancellationException) null else msg) }
+          showStatus(msg)
+        },
+      )
+    }
+  }
+
+  fun cancelExport() {
+    exportCancelled.set(true)
+    exportJob?.cancel()
+  }
+
+  fun saveExportToStorage(context: Context) {
+    val res = _uiState.value.exportResult ?: return
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val saved = withContext(Dispatchers.IO) { VideoExportEngine.saveExportToDeviceStorage(appCtx, res) }
+      saved.fold(
+        onSuccess = { showStatus(it) },
+        onFailure = { _uiState.update { s -> s.copy(exportError = "Save failed: ${it.message}") } },
+      )
+    }
+  }
+
+  fun shareExport(context: Context) {
+    val res = _uiState.value.exportResult ?: return
+    launchShareIntent(context, res.file, res.mimeType, "Share POLYFORGE 3D Export")
+  }
+
+  private fun launchShareIntent(context: Context, file: File, mimeType: String, title: String) {
+    try {
+      val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+      val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      context.startActivity(Intent.createChooser(intent, title))
+    } catch (t: Throwable) {
+      _uiState.update { it.copy(exportError = "Share failed: ${t.message}") }
+    }
+  }
+
+  private fun sampleVec3(track: AnimationTrack, timeSec: Float): Vec3? {
+    val times = track.times; val vals = track.values
+    if (times.isEmpty()) return null
+    val stride = if (track.interpolation == AnimationInterpolation.CUBICSPLINE) 9 else 3
+    val offset = if (track.interpolation == AnimationInterpolation.CUBICSPLINE) 3 else 0
+    if (times.size == 1 || timeSec <= times.first()) {
+      return if (vals.size >= offset + 3) Vec3(vals[offset], vals[offset + 1], vals[offset + 2]) else null
+    }
+    if (timeSec >= times.last()) {
+      val base = times.lastIndex * stride + offset
+      return if (base + 2 < vals.size) Vec3(vals[base], vals[base + 1], vals[base + 2]) else null
+    }
+    val i = findSegment(times, timeSec)
+    val t0 = times[i]; val t1 = times[i + 1]
+    val alpha = if (track.interpolation == AnimationInterpolation.STEP || t1 - t0 < 1e-6f) 0f else (timeSec - t0) / (t1 - t0)
+    val b0 = i * stride + offset; val b1 = (i + 1) * stride + offset
+    if (b1 + 2 >= vals.size) return null
+    return Vec3.lerp(Vec3(vals[b0], vals[b0 + 1], vals[b0 + 2]), Vec3(vals[b1], vals[b1 + 1], vals[b1 + 2]), alpha)
+  }
+
+  private fun sampleQuat(track: AnimationTrack, timeSec: Float): Quat? {
+    val times = track.times; val vals = track.values
+    if (times.isEmpty()) return null
+    val stride = if (track.interpolation == AnimationInterpolation.CUBICSPLINE) 12 else 4
+    val offset = if (track.interpolation == AnimationInterpolation.CUBICSPLINE) 4 else 0
+    if (times.size == 1 || timeSec <= times.first()) {
+      return if (vals.size >= offset + 4) Quat(vals[offset], vals[offset + 1], vals[offset + 2], vals[offset + 3]).normalized() else null
+    }
+    if (timeSec >= times.last()) {
+      val base = times.lastIndex * stride + offset
+      return if (base + 3 < vals.size) Quat(vals[base], vals[base + 1], vals[base + 2], vals[base + 3]).normalized() else null
+    }
+    val i = findSegment(times, timeSec)
+    val t0 = times[i]; val t1 = times[i + 1]
+    val alpha = if (track.interpolation == AnimationInterpolation.STEP || t1 - t0 < 1e-6f) 0f else (timeSec - t0) / (t1 - t0)
+    val b0 = i * stride + offset; val b1 = (i + 1) * stride + offset
+    if (b1 + 3 >= vals.size) return null
+    val q0 = Quat(vals[b0], vals[b0 + 1], vals[b0 + 2], vals[b0 + 3]).normalized()
+    val q1 = Quat(vals[b1], vals[b1 + 1], vals[b1 + 2], vals[b1 + 3]).normalized()
+    return Quat.slerp(q0, q1, alpha)
+  }
+
+  private fun findSegment(times: FloatArray, t: Float): Int {
+    var lo = 0; var hi = times.size - 2
+    while (lo <= hi) {
+      val mid = (lo + hi) ushr 1
+      if (t < times[mid]) hi = mid - 1
+      else if (t >= times[mid + 1]) lo = mid + 1
+      else return mid
+    }
+    return lo.coerceIn(0, times.size - 2)
+  }
+
+  private fun showStatus(message: String) {
+    statusJob?.cancel()
+    _uiState.update { it.copy(statusBanner = message) }
+    statusJob = viewModelScope.launch {
+      delay(3200L)
+      _uiState.update { it.copy(statusBanner = null) }
+    }
+  }
+
+  // =========================================================================
+  // STEP 11 — ADVANCED 3D SCULPTING
+  // =========================================================================
+
+  fun updateSculptSettings(transform: (SculptSettings) -> SculptSettings) {
+    _uiState.update {
+      val next = transform(it.sculptSettings)
+      it.copy(
+        sculptSettings = next,
+        rigSettings = if (next.enabled) it.rigSettings.copy(weightPaintMode = false) else it.rigSettings,
+      )
+    }
+  }
+
+  fun beginSculptStroke() {
+    gestureStartSnapshot = _uiState.value.sceneData
+  }
+
+  fun applySculptStroke(objectId: String, localHit: Vec3, localDelta: Vec3, localNormal: Vec3) {
+    val state = _uiState.value
+    if (!state.sculptSettings.enabled) return
+    val obj = state.sceneData.findObject(objectId) ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val sculpted = SculptEngine.applyStroke(prim, localHit, localDelta, localNormal, state.sculptSettings)
+    if (sculpted === prim) return
+    _uiState.update { s ->
+      val objs = s.sceneData.objects.map { o ->
+        if (o.id == objectId) o.copy(primitives = listOf(sculpted) + o.primitives.drop(1)) else o
+      }
+      s.copy(sceneData = s.sceneData.copy(objects = objs))
+    }
+  }
+
+  fun endSculptStroke() {
+    val snap = gestureStartSnapshot ?: return
+    gestureStartSnapshot = null
+    if (snap != _uiState.value.sceneData) {
+      pushUndoSnapshot(snap)
+    }
+  }
+
+  fun subdivideSelectedForSculpt() {
+    val state = _uiState.value
+    val obj = state.selectedObject ?: return
+    if (obj.type != ObjectType.MESH) return
+    val prim = obj.primitives.firstOrNull() ?: return
+    pushUndoSnapshot(state.sceneData)
+    val sub = SculptEngine.subdivideUniform(prim)
+    if (sub === prim) {
+      showStatus("Mesh reached mobile vertex cap")
+      return
+    }
+    _uiState.update { s ->
+      val objs = s.sceneData.objects.map { o ->
+        if (o.id == obj.id) o.copy(primitives = listOf(sub) + o.primitives.drop(1)) else o
+      }
+      s.copy(sceneData = s.sceneData.copy(objects = objs))
+    }
+    showStatus("Subdivided: ${sub.vertexCount} verts • ${sub.triangleCount} tris")
+  }
+
+  // =========================================================================
+  // STEP 12 — ADVANCED CHARACTER RIGGING
+  // =========================================================================
+
+  fun createHumanArmature() {
+    val state = _uiState.value
+    pushUndoSnapshot(state.sceneData)
+    val (bones, skin) = RiggingEngine.createHumanArmature("HumanArmature")
+    rigPoseRestSnapshot = bones.associate { it.id to it.transform }
+    _uiState.update { s ->
+      s.copy(
+        sceneData = s.sceneData.copy(
+          objects = s.sceneData.objects + bones,
+          skins = s.sceneData.skins + (skin.id to skin),
+        ),
+        selectedObjectId = bones.firstOrNull()?.id,
+        selectedObjectIds = setOfNotNull(bones.firstOrNull()?.id),
+        rigSettings = s.rigSettings.copy(paintBoneId = bones.firstOrNull()?.id),
+      )
+    }
+    showStatus("Created human armature (${bones.size} bones)")
+  }
+
+  fun bindSelectedMeshToRig() {
+    val state = _uiState.value
+    val meshObj = state.selectedObject?.takeIf { it.type == ObjectType.MESH }
+      ?: state.sceneData.objects.firstOrNull { it.type == ObjectType.MESH }
+    val skin = state.sceneData.skins.values.lastOrNull()
+    if (meshObj == null || skin == null) {
+      showStatus("Create a rig and select a mesh first")
+      return
+    }
+    pushUndoSnapshot(state.sceneData)
+    val bound = RiggingEngine.bindMeshToArmature(meshObj, state.sceneData, skin)
+    _uiState.update { s ->
+      s.copy(sceneData = s.sceneData.copy(objects = s.sceneData.objects.map { if (it.id == meshObj.id) bound else it }))
+    }
+    showStatus("Bound '${meshObj.name}' to '${skin.name}'")
+  }
+
+  fun updateRigSettings(transform: (RigSettings) -> RigSettings) {
+    _uiState.update {
+      val next = transform(it.rigSettings)
+      it.copy(
+        rigSettings = next,
+        sculptSettings = if (next.weightPaintMode) it.sculptSettings.copy(enabled = false) else it.sculptSettings,
+      )
+    }
+  }
+
+  fun applyWeightPaintStroke(objectId: String, localHit: Vec3) {
+    val state = _uiState.value
+    val boneId = state.rigSettings.paintBoneId ?: return
+    val obj = state.sceneData.findObject(objectId) ?: return
+    val skin = obj.skinId?.let { state.sceneData.skins[it] } ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val painted = RiggingEngine.paintBoneWeights(
+      prim = prim,
+      skin = skin,
+      boneObjectId = boneId,
+      localHit = localHit,
+      radius = state.rigSettings.weightBrushRadius,
+      strength = state.rigSettings.weightBrushStrength,
+      addMode = state.rigSettings.weightAddMode,
+    )
+    if (painted === prim) return
+    _uiState.update { s ->
+      s.copy(
+        sceneData = s.sceneData.copy(
+          objects = s.sceneData.objects.map { o ->
+            if (o.id == objectId) o.copy(primitives = listOf(painted) + o.primitives.drop(1)) else o
+          }
+        )
+      )
+    }
+  }
+
+  fun solveArmIk(isLeft: Boolean) {
+    val state = _uiState.value
+    val suffix = if (isLeft) "_L" else "_R"
+    val upper = state.sceneData.objects.firstOrNull { it.type == ObjectType.BONE && it.name == "UpperArm$suffix" } ?: return
+    val lower = state.sceneData.objects.firstOrNull { it.type == ObjectType.BONE && it.name == "Forearm$suffix" } ?: return
+    val hand = state.sceneData.objects.firstOrNull { it.type == ObjectType.BONE && it.name == "Hand$suffix" } ?: return
+    pushUndoSnapshot(state.sceneData)
+    val rotMap = RiggingEngine.solveTwoBoneIk(state.sceneData, upper.id, lower.id, hand.id, state.rigSettings.ikTargetPos)
+    _uiState.update { s ->
+      s.copy(
+        sceneData = s.sceneData.copy(
+          objects = s.sceneData.objects.map { o ->
+            rotMap[o.id]?.let { rot -> o.copy(transform = o.transform.copy(rotationDeg = rot)) } ?: o
+          }
+        )
+      )
+    }
+    showStatus("Solved ${if (isLeft) "Left" else "Right"} Arm IK")
+  }
+
+  fun resetRigPose() {
+    if (rigPoseRestSnapshot.isEmpty()) return
+    pushUndoSnapshot(_uiState.value.sceneData)
+    _uiState.update { s ->
+      s.copy(
+        sceneData = s.sceneData.copy(
+          objects = s.sceneData.objects.map { o ->
+            rigPoseRestSnapshot[o.id]?.let { o.copy(transform = it) } ?: o
+          }
+        )
+      )
+    }
+    showStatus("Pose reset to rest")
+  }
+
+  fun saveRigToStorage(context: Context) {
+    val state = _uiState.value
+    val skin = state.sceneData.skins.values.lastOrNull() ?: return
+    val json = RiggingEngine.serializeRigToJson(state.sceneData, skin)
+    savedRigJson = json
+    runCatching {
+      File(context.filesDir, "saved_rig.json").writeText(json)
+    }
+    _uiState.update { it.copy(hasSavedRig = true) }
+    showStatus("Saved rig '${skin.name}'")
+  }
+
+  fun loadRigFromStorage(context: Context) {
+    val json = savedRigJson ?: runCatching { File(context.filesDir, "saved_rig.json").readText() }.getOrNull() ?: return
+    val (bones, skin) = RiggingEngine.deserializeRigFromJson(json) ?: return
+    pushUndoSnapshot(_uiState.value.sceneData)
+    rigPoseRestSnapshot = bones.associate { it.id to it.transform }
+    _uiState.update { s ->
+      val filtered = s.sceneData.objects.filter { it.id !in bones.map { b -> b.id }.toSet() }
+      s.copy(sceneData = s.sceneData.copy(objects = filtered + bones, skins = s.sceneData.skins + (skin.id to skin)))
+    }
+    showStatus("Loaded rig '${skin.name}'")
+  }
+
+  // =========================================================================
+  // STEP 13 — PHYSICS SIMULATION
+  // =========================================================================
+
+  fun updatePhysicsWorld(transform: (PhysicsWorldSettings) -> PhysicsWorldSettings) {
+    _uiState.update { it.copy(physicsWorld = transform(it.physicsWorld)) }
+    ensureSimLoopRunning()
+  }
+
+  fun updatePhysicsBody(objectId: String, settings: PhysicsBodySettings) {
+    _uiState.update { it.copy(physicsBodies = it.physicsBodies + (objectId to settings)) }
+  }
+
+  fun togglePhysicsSimulation(running: Boolean) {
+    if (running && !_uiState.value.physicsWorld.running) {
+      physicsResetSnapshot = _uiState.value.sceneData
+      // Auto-assign selected mesh or default cube as dynamic rigid body if none configured yet
+      val currentBodies = _uiState.value.physicsBodies
+      val nextBodies = if (currentBodies.values.all { it.type == PhysicsBodyType.NONE }) {
+        val targetId = _uiState.value.selectedObjectId?.takeIf { _uiState.value.sceneData.findObject(it)?.type == ObjectType.MESH }
+          ?: _uiState.value.sceneData.objects.firstOrNull { it.type == ObjectType.MESH }?.id
+        if (targetId != null) currentBodies + (targetId to PhysicsBodySettings(type = PhysicsBodyType.RIGID_DYNAMIC)) else currentBodies
+      } else currentBodies
+      _uiState.update { it.copy(physicsBodies = nextBodies, physicsWorld = it.physicsWorld.copy(running = true)) }
+      showStatus("Physics running")
+    } else {
+      _uiState.update { it.copy(physicsWorld = it.physicsWorld.copy(running = running)) }
+      if (!running) showStatus("Physics paused")
+    }
+    ensureSimLoopRunning()
+  }
+
+  fun resetPhysicsSimulation() {
+    physicsWorldEngine.reset()
+    val snap = physicsResetSnapshot
+    _uiState.update { s ->
+      s.copy(
+        sceneData = snap ?: s.sceneData,
+        physicsWorld = s.physicsWorld.copy(running = false),
+      )
+    }
+    physicsResetSnapshot = null
+    showStatus("Physics reset")
+  }
+
+  fun addClothSheet() {
+    val state = _uiState.value
+    pushUndoSnapshot(state.sceneData)
+    val matId = "mat_cloth_${UUID.randomUUID().toString().take(6)}"
+    val clothMat = MaterialData(id = matId, name = "Cloth Fabric", baseColor = floatArrayOf(0.86f, 0.34f, 0.24f, 1f), metallic = 0.0f, roughness = 0.85f, doubleSided = true)
+    val clothObj = PhysicsWorld.createClothObject(matId, Vec3(0f, 2.3f, 0f))
+    _uiState.update { s ->
+      s.copy(
+        sceneData = s.sceneData.copy(
+          objects = s.sceneData.objects + clothObj,
+          materials = s.sceneData.materials + (matId to clothMat),
+        ),
+        selectedObjectId = clothObj.id,
+        selectedObjectIds = setOf(clothObj.id),
+        physicsBodies = s.physicsBodies + (clothObj.id to PhysicsBodySettings(type = PhysicsBodyType.CLOTH, mass = 0.8f, stiffness = 0.88f, pinTopEdge = true)),
+        physicsWorld = s.physicsWorld.copy(windStrength = s.physicsWorld.windStrength.coerceAtLeast(3.2f)),
+      )
+    }
+    showStatus("Added Cloth Sheet — tap Start Sim")
+  }
+
+  // =========================================================================
+  // STEP 14 — GPU VFX & FLUID PARTICLES
+  // =========================================================================
+
+  fun updateVfxSettings(transform: (VfxSettings) -> VfxSettings) {
+    _uiState.update { s ->
+      val next = transform(s.vfxSettings)
+      if (!next.enabled) vfxSystemEngine.step(next, 0.016f)
+      s.copy(vfxSettings = next, vfxBuffer = if (next.enabled) vfxSystemEngine.latestBuffer else null)
+    }
+    ensureSimLoopRunning()
+  }
+
+  fun triggerVfxExplosion() {
+    val next = _uiState.value.vfxSettings.copy(enabled = true, playing = true, preset = com.example.engine.vfx.VfxPreset.EXPLOSION)
+    vfxSystemEngine.triggerExplosion(next)
+    _uiState.update { it.copy(vfxSettings = next, vfxBuffer = vfxSystemEngine.latestBuffer) }
+    ensureSimLoopRunning()
+    showStatus("Explosion triggered!")
+  }
+
+  fun resetVfx() {
+    val cur = _uiState.value.vfxSettings
+    vfxSystemEngine.reset(cur)
+    _uiState.update { it.copy(vfxBuffer = vfxSystemEngine.latestBuffer) }
+  }
+
+  private fun ensureSimLoopRunning() {
+    val needsLoop = _uiState.value.physicsWorld.running || (_uiState.value.vfxSettings.enabled && _uiState.value.vfxSettings.playing)
+    if (!needsLoop) {
+      simLoopJob?.cancel()
+      simLoopJob = null
+      return
+    }
+    if (simLoopJob?.isActive == true) return
+    simLoopJob = viewModelScope.launch {
+      var lastNs = System.nanoTime()
+      while (isActive) {
+        val state = _uiState.value
+        if (!state.physicsWorld.running && !(state.vfxSettings.enabled && state.vfxSettings.playing)) break
+        val now = System.nanoTime()
+        val dt = ((now - lastNs) / 1_000_000_000f).coerceIn(0.008f, 0.033f)
+        lastNs = now
+
+        val nextScene = if (state.physicsWorld.running) {
+          physicsWorldEngine.step(state.sceneData, state.physicsBodies, state.physicsWorld, dt)
+        } else state.sceneData
+
+        val nextVfxBuf = if (state.vfxSettings.enabled) {
+          vfxSystemEngine.step(state.vfxSettings, dt)
+          vfxSystemEngine.latestBuffer
+        } else null
+
+        _uiState.update { it.copy(sceneData = nextScene, vfxBuffer = nextVfxBuf) }
+        delay(22L)
+      }
+      simLoopJob = null
+    }
+  }
+
+  // =========================================================================
+  // STEP 15 — VISUAL NODE EDITOR
+  // =========================================================================
+
+  fun openNodeEditor() {
+    val eval = _uiState.value.activeMaterial?.let { NodeGraphEngine.evaluate(_uiState.value.nodeGraph, it) }
+    _uiState.update { it.copy(showNodeEditor = true, nodeEvalResult = eval) }
+  }
+
+  fun closeNodeEditor() {
+    _uiState.update { it.copy(showNodeEditor = false) }
+  }
+
+  fun addNode(type: NodeType) {
+    val offset = (_uiState.value.nodeGraph.nodes.size % 6) * 28f
+    val node = ShaderNode(type = type, x = 140f + offset, y = 80f + offset)
+    updateNodeGraph { it.copy(nodes = it.nodes + node) }
+  }
+
+  fun moveNode(nodeId: String, dx: Float, dy: Float) {
+    _uiState.update { s ->
+      s.copy(
+        nodeGraph = s.nodeGraph.copy(
+          nodes = s.nodeGraph.nodes.map { n ->
+            if (n.id == nodeId) n.copy(x = n.x + dx, y = n.y + dy) else n
+          }
+        )
+      )
+    }
+  }
+
+  fun deleteNode(nodeId: String) {
+    updateNodeGraph { g ->
+      g.copy(
+        nodes = g.nodes.filter { it.id != nodeId || it.type == NodeType.MATERIAL_OUTPUT },
+        connections = g.connections.filter { it.fromNodeId != nodeId && it.toNodeId != nodeId },
+      )
+    }
+  }
+
+  fun duplicateNode(nodeId: String) {
+    val orig = _uiState.value.nodeGraph.nodes.firstOrNull { it.id == nodeId } ?: return
+    if (orig.type == NodeType.MATERIAL_OUTPUT) return
+    val copy = orig.copy(id = "node_${UUID.randomUUID().toString().take(8)}", x = orig.x + 36f, y = orig.y + 36f)
+    updateNodeGraph { it.copy(nodes = it.nodes + copy) }
+  }
+
+  fun updateNode(nodeId: String, transform: (ShaderNode) -> ShaderNode) {
+    updateNodeGraph { g -> g.copy(nodes = g.nodes.map { if (it.id == nodeId) transform(it) else it }) }
+  }
+
+  fun connectNodeSockets(fromNodeId: String, fromSocket: String, toNodeId: String, toSocket: String) {
+    updateNodeGraph { g ->
+      val filtered = g.connections.filterNot { it.toNodeId == toNodeId && it.toSocket == toSocket }
+      val next = NodeConnection(fromNodeId = fromNodeId, fromSocket = fromSocket, toNodeId = toNodeId, toSocket = toSocket)
+      g.copy(connections = filtered + next)
+    }
+  }
+
+  fun disconnectNodeInput(toNodeId: String, toSocket: String) {
+    updateNodeGraph { g -> g.copy(connections = g.connections.filterNot { it.toNodeId == toNodeId && it.toSocket == toSocket }) }
+  }
+
+  private fun updateNodeGraph(transform: (NodeGraph) -> NodeGraph) {
+    val state = _uiState.value
+    val nextGraph = transform(state.nodeGraph)
+    val activeMat = state.activeMaterial
+    val eval = activeMat?.let { NodeGraphEngine.evaluate(nextGraph, it) }
+
+    var nextScene = state.sceneData
+    if (activeMat != null && eval != null) {
+      val updatedMat = activeMat.copy(
+        baseColor = eval.baseColor,
+        metallic = eval.metallic,
+        roughness = eval.roughness,
+        emissive = eval.emissive,
+        baseColorTextureId = eval.textureId,
+      )
+      nextScene = nextScene.copy(materials = nextScene.materials + (activeMat.id to updatedMat))
+    }
+
+    // Apply live Geometry Displace node output to selected mesh safely from base snapshot
+    val selObj = state.selectedObject
+    if (eval != null && selObj != null && selObj.type == ObjectType.MESH && selObj.primitives.isNotEmpty()) {
+      val basePrim = nodeBaseMeshes.getOrPut(selObj.id) { selObj.primitives.first() }
+      if (abs(eval.displaceStrength) >= 0.002f) {
+        val displaced = NodeGraphEngine.applyGeometryDisplacement(basePrim, eval.displaceStrength, eval.displaceFrequency)
+        nextScene = nextScene.copy(
+          objects = nextScene.objects.map { o ->
+            if (o.id == selObj.id) o.copy(primitives = listOf(displaced) + o.primitives.drop(1)) else o
+          }
+        )
+      }
+    }
+
+    _uiState.update { it.copy(nodeGraph = nextGraph, nodeEvalResult = eval, sceneData = nextScene) }
+  }
+
+  fun saveNodeGraph(context: Context) {
+    val json = NodeGraphEngine.serializeToJson(_uiState.value.nodeGraph)
+    savedNodeGraphJson = json
+    runCatching { File(context.filesDir, "saved_nodes.json").writeText(json) }
+    _uiState.update { it.copy(hasSavedNodeGraph = true) }
+    showStatus("Saved node graph")
+  }
+
+  fun loadNodeGraph(context: Context) {
+    val json = savedNodeGraphJson ?: runCatching { File(context.filesDir, "saved_nodes.json").readText() }.getOrNull() ?: return
+    val loaded = NodeGraphEngine.deserializeFromJson(json) ?: return
+    updateNodeGraph { loaded }
+    showStatus("Loaded node graph '${loaded.name}'")
+  }
+
+  // =========================================================================
+  // STEP 16 — VIDEO SEQUENCE EDITOR
+  // =========================================================================
+  fun openVideoEditor() {
+    _uiState.update { it.copy(showVideoEditor = true) }
+  }
+
+  fun closeVideoEditor() {
+    seqPlaybackJob?.cancel()
+    seqPlaybackJob = null
+    _uiState.update { it.copy(showVideoEditor = false, isSeqPlaying = false) }
+  }
+
+  fun importSequenceMedia(context: Context, uri: Uri, trackType: MediaTrackType) {
+    val appCtx = context.applicationContext
+    val insertAt = _uiState.value.sequenceProject.totalDurationSec
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        VideoSequenceEngine.importMediaFromUri(appCtx, uri, trackType, insertAt)
+      }
+      res.onSuccess { clip ->
+        _uiState.update {
+          it.copy(
+            sequenceProject = VideoSequenceEngine.addClip(it.sequenceProject, clip),
+            selectedSeqClipId = clip.id,
+          )
+        }
+        showStatus("Added ${clip.name} (${String.format("%.1fs", clip.durationSec)})")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Could not import media: ${err.message}") }
+      }
+    }
+  }
+
+  fun importRendered3DIntoSequence(context: Context) {
+    val exported = _uiState.value.exportResult
+    if (exported != null && exported.format == ExportFormat.MP4_H264 && exported.file.exists()) {
+      val insertAt = _uiState.value.sequenceProject.totalDurationSec
+      val clip = VideoSequenceEngine.createClipFromFile(exported.file, exported.file.name, MediaTrackType.VIDEO, insertAt, isRendered3D = true)
+      _uiState.update {
+        it.copy(
+          sequenceProject = VideoSequenceEngine.addClip(it.sequenceProject, clip),
+          selectedSeqClipId = clip.id,
+        )
+      }
+      showStatus("Imported rendered 3D clip to timeline")
+      return
+    }
+    // Otherwise check latest exported MP4 in filesDir/exports
+    val latest = File(context.filesDir, "exports").listFiles { f -> f.name.endsWith(".mp4") }?.maxByOrNull { it.lastModified() }
+    if (latest != null) {
+      val insertAt = _uiState.value.sequenceProject.totalDurationSec
+      val clip = VideoSequenceEngine.createClipFromFile(latest, latest.name, MediaTrackType.VIDEO, insertAt, isRendered3D = true)
+      _uiState.update {
+        it.copy(
+          sequenceProject = VideoSequenceEngine.addClip(it.sequenceProject, clip),
+          selectedSeqClipId = clip.id,
+        )
+      }
+      showStatus("Imported ${latest.name} to timeline")
+    } else {
+      closeVideoEditor()
+      openRenderExportSheet(context)
+      showStatus("Render an MP4 animation first to import it into Video Editor")
+    }
+  }
+
+  fun selectSeqClip(clipId: String?) { _uiState.update { it.copy(selectedSeqClipId = clipId) } }
+  fun seekSeq(timeSec: Float) {
+    _uiState.update { s ->
+      s.copy(sequenceProject = s.sequenceProject.copy(playheadSec = timeSec.coerceIn(0f, max(0.1f, s.sequenceProject.totalDurationSec))))
+    }
+  }
+  fun setSeqZoom(zoom: Float) {
+    _uiState.update { s -> s.copy(sequenceProject = s.sequenceProject.copy(zoomPxPerSec = zoom.coerceIn(24f, 160f))) }
+  }
+  fun toggleSeqPlay() {
+    val next = !_uiState.value.isSeqPlaying
+    _uiState.update { it.copy(isSeqPlaying = next) }
+    seqPlaybackJob?.cancel()
+    if (next) {
+      seqPlaybackJob = viewModelScope.launch {
+        while (isActive && _uiState.value.isSeqPlaying) {
+          delay(50L)
+          val p = _uiState.value.sequenceProject
+          val total = p.totalDurationSec
+          if (total <= 0.1f) {
+            _uiState.update { it.copy(isSeqPlaying = false) }
+            break
+          }
+          val nTime = p.playheadSec + 0.05f
+          if (nTime >= total) {
+            _uiState.update { it.copy(isSeqPlaying = false, sequenceProject = it.sequenceProject.copy(playheadSec = 0f)) }
+            break
+          }
+          _uiState.update { it.copy(sequenceProject = it.sequenceProject.copy(playheadSec = nTime)) }
+        }
+      }
+    }
+  }
+
+  fun splitSelectedSeqClip() {
+    val s = _uiState.value
+    val id = s.selectedSeqClipId ?: return
+    val next = VideoSequenceEngine.splitClipAt(s.sequenceProject, id, s.sequenceProject.playheadSec)
+    _uiState.update { it.copy(sequenceProject = next) }
+    showStatus(if (next.clips.size > s.sequenceProject.clips.size) "Clip split at playhead" else "Move playhead inside clip to split")
+  }
+
+  fun mergeSelectedSeqClip() {
+    val s = _uiState.value
+    val id = s.selectedSeqClipId ?: return
+    val (next, msg) = VideoSequenceEngine.mergeWithNext(s.sequenceProject, id)
+    _uiState.update { it.copy(sequenceProject = next) }
+    showStatus(msg)
+  }
+
+  fun deleteSelectedSeqClip() {
+    val id = _uiState.value.selectedSeqClipId ?: return
+    _uiState.update { it.copy(sequenceProject = VideoSequenceEngine.removeClip(it.sequenceProject, id), selectedSeqClipId = null) }
+    showStatus("Clip removed")
+  }
+
+  fun moveSeqClipOrder(clipId: String, delta: Int) {
+    _uiState.update { it.copy(sequenceProject = VideoSequenceEngine.shiftClipOrder(it.sequenceProject, clipId, delta)) }
+  }
+
+  fun trimSeqClip(clipId: String, trimStart: Float, trimEnd: Float) {
+    _uiState.update { it.copy(sequenceProject = VideoSequenceEngine.trimClip(it.sequenceProject, clipId, trimStart, trimEnd)) }
+  }
+
+  fun updateSeqClipAudio(clipId: String, volume: Float, fadeIn: Float, fadeOut: Float) {
+    _uiState.update {
+      it.copy(
+        sequenceProject = VideoSequenceEngine.updateClip(it.sequenceProject, clipId) { c ->
+          c.copy(volume = volume.coerceIn(0f, 1.5f), fadeInSec = fadeIn.coerceIn(0f, 5f), fadeOutSec = fadeOut.coerceIn(0f, 5f))
+        }
+      )
+    }
+  }
+
+  fun updateSeqClipTransition(clipId: String, type: VideoTransitionType, dur: Float) {
+    _uiState.update {
+      it.copy(
+        sequenceProject = VideoSequenceEngine.updateClip(it.sequenceProject, clipId) { c ->
+          c.copy(transitionIn = type, transitionDurationSec = dur.coerceIn(0.1f, 3f))
+        }
+      )
+    }
+  }
+
+  fun updateSeqClipEffect(clipId: String, effect: VideoEffectType) {
+    _uiState.update {
+      it.copy(
+        sequenceProject = VideoSequenceEngine.updateClip(it.sequenceProject, clipId) { c -> c.copy(effect = effect) }
+      )
+    }
+  }
+
+  fun updateSeqExportFormat(width: Int, height: Int, fps: Int) {
+    _uiState.update { it.copy(sequenceProject = it.sequenceProject.copy(width = width, height = height, fps = fps)) }
+  }
+
+  fun startSeqExport(context: Context) {
+    if (_uiState.value.isSeqExporting) return
+    val appCtx = context.applicationContext
+    val proj = _uiState.value.sequenceProject
+    seqExportCancelled.set(false)
+    _uiState.update { it.copy(isSeqExporting = true, seqExportProgress = 0f, seqExportMessage = "Preparing export…", seqExportedFile = null) }
+    seqExportJob = viewModelScope.launch {
+      try {
+        val out = withContext(Dispatchers.IO) {
+          VideoSequenceExporter.exportSequenceToMp4(appCtx, proj, 6, seqExportCancelled) { frame, total, msg ->
+            _uiState.update {
+              it.copy(
+                seqExportProgress = if (total > 0) frame.toFloat() / total else 0f,
+                seqExportMessage = msg,
+              )
+            }
+          }
+        }
+        _uiState.update { it.copy(isSeqExporting = false, seqExportProgress = 1f, seqExportMessage = "Export complete", seqExportedFile = out) }
+        showStatus("Exported ${out.name}")
+      } catch (_: CancellationException) {
+        _uiState.update { it.copy(isSeqExporting = false, seqExportMessage = "Cancelled") }
+        showStatus("Sequence export cancelled")
+      } catch (e: Throwable) {
+        _uiState.update { it.copy(isSeqExporting = false, errorDialogMessage = "Sequence export failed: ${e.message}") }
+      }
+    }
+  }
+
+  fun cancelSeqExport() { seqExportCancelled.set(true); seqExportJob?.cancel() }
+
+  fun saveSeqExportToGallery(context: Context, file: File) {
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        runCatching {
+          val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+              put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_MOVIES + "/POLYFORGE")
+            }
+          }
+          val uri = context.contentResolver.insert(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Could not create MediaStore entry")
+          context.contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+          uri
+        }
+      }
+      res.onSuccess { showStatus("Saved sequence MP4 to Movies/POLYFORGE") }
+        .onFailure { showStatus("Save failed: ${it.message}") }
+    }
+  }
+
+  fun shareSeqExport(context: Context, file: File) {
+    runCatching {
+      val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+      val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "video/mp4"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      context.startActivity(Intent.createChooser(intent, "Share Sequence Video"))
+    }.onFailure { showStatus("Unable to share video: ${it.message}") }
+  }
+
+  // =========================================================================
+  // STEP 17 — 3D ASSET LIBRARY
+  // =========================================================================
+  fun openAssetLibrary(context: Context) {
+    val appCtx = context.applicationContext
+    _uiState.update { it.copy(showAssetLibrary = true) }
+    viewModelScope.launch {
+      val entries = withContext(Dispatchers.IO) { AssetLibraryEngine.loadCatalog(appCtx) }
+      _uiState.update { it.copy(assetEntries = entries) }
+    }
+  }
+
+  fun closeAssetLibrary() { _uiState.update { it.copy(showAssetLibrary = false) } }
+
+  fun importModelIntoAssetLibrary(context: Context, uri: Uri, category: AssetCategory) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { AssetLibraryEngine.importModelUriIntoLibrary(appCtx, uri, category) }
+      res.onSuccess { entry ->
+        val next = withContext(Dispatchers.IO) { AssetLibraryEngine.loadCatalog(appCtx) }
+        _uiState.update { it.copy(assetEntries = next) }
+        showStatus("Saved '${entry.name}' to Asset Library")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Asset import failed: ${err.message}") }
+      }
+    }
+  }
+
+  fun addAssetToActiveScene(context: Context, entry: AssetEntry) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val cur = _uiState.value
+      pushUndoSnapshot(cur.sceneData)
+      val (nextScene, newId) = withContext(Dispatchers.IO) {
+        AssetLibraryEngine.instantiateIntoScene(appCtx, entry, cur.sceneData, cur.selectedObjectId)
+      }
+      val updatedEntries = withContext(Dispatchers.IO) {
+        AssetLibraryEngine.markUsed(appCtx, entry.id, cur.assetEntries)
+      }
+      _uiState.update {
+        it.copy(
+          sceneData = nextScene,
+          selectedObjectId = newId ?: it.selectedObjectId,
+          selectedObjectIds = setOfNotNull(newId ?: it.selectedObjectId),
+          assetEntries = updatedEntries,
+          showAssetLibrary = false,
+        )
+      }
+      showStatus("Added '${entry.name}' to scene")
+    }
+  }
+
+  fun toggleAssetFavorite(context: Context, entryId: String) {
+    val next = AssetLibraryEngine.toggleFavorite(context.applicationContext, entryId, _uiState.value.assetEntries)
+    _uiState.update { it.copy(assetEntries = next) }
+  }
+
+  fun renameAsset(context: Context, entryId: String, newName: String) {
+    val next = AssetLibraryEngine.renameAsset(context.applicationContext, entryId, newName, _uiState.value.assetEntries)
+    _uiState.update { it.copy(assetEntries = next) }
+  }
+
+  fun deleteAsset(context: Context, entryId: String) {
+    val next = AssetLibraryEngine.deleteAsset(context.applicationContext, entryId, _uiState.value.assetEntries)
+    _uiState.update { it.copy(assetEntries = next) }
+    showStatus("Deleted asset")
+  }
+
+  // =========================================================================
+  // STEP 18 — ADVANCED COMPOSITING SYSTEM
+  // =========================================================================
+  fun openCompositor(context: Context) {
+    val savedExists = savedCompGraphJson != null || File(context.filesDir, "saved_compositor.json").exists()
+    _uiState.update { it.copy(showCompositor = true, hasSavedCompGraph = savedExists) }
+    if (compSourceBitmap == null || _uiState.value.renderedBitmap != null) {
+      refreshCompositorSource()
+    } else {
+      recomputeCompositorPreview()
+    }
+  }
+
+  fun closeCompositor() { _uiState.update { it.copy(showCompositor = false) } }
+
+  fun refreshCompositorSource() {
+    val existing = _uiState.value.renderedBitmap
+    if (existing != null && !existing.isRecycled) {
+      compSourceBitmap = existing.copy(Bitmap.Config.ARGB_8888, false)
+      recomputeCompositorPreview()
+      return
+    }
+    // Render a real fast snapshot of the current 3D scene using our software PBR thumbnail + scene colors
+    viewModelScope.launch {
+      val bmp = withContext(Dispatchers.IO) {
+        val w = 480; val h = 270
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawColor(Color.rgb(18, 22, 28))
+        val firstMesh = _uiState.value.sceneData.objects.firstOrNull { it.type == ObjectType.MESH && it.primitives.isNotEmpty() }
+        if (firstMesh != null) {
+          val mat = firstMesh.materialId?.let { _uiState.value.sceneData.materials[it] }
+          val rgb = mat?.baseColor ?: floatArrayOf(0f, 0.83f, 0.9f, 1f)
+          val col = Color.rgb((rgb[0] * 255).toInt(), (rgb[1] * 255).toInt(), (rgb[2] * 255).toInt())
+          val thumb = com.example.engine.assets.AssetLibraryEngine.renderMeshThumbnail(firstMesh.primitives, col, 240)
+          c.drawBitmap(thumb, (w - 240) / 2f, (h - 240) / 2f, null)
+          thumb.recycle()
+        }
+        out
+      }
+      compSourceBitmap = bmp
+      recomputeCompositorPreview()
+    }
+  }
+
+  private fun recomputeCompositorPreview() {
+    val src = compSourceBitmap ?: return
+    val graph = _uiState.value.compGraph
+    viewModelScope.launch {
+      val out = withContext(Dispatchers.Default) { CompositorEngine.evaluateBitmap(graph, src, 420) }
+      _uiState.update { it.copy(compPreviewBitmap = out) }
+    }
+  }
+
+  fun addCompNode(type: CompNodeType) {
+    _uiState.update { s ->
+      val n = CompNode(type = type, x = 180f + (s.compGraph.nodes.size % 4) * 32f, y = 160f + (s.compGraph.nodes.size % 3) * 28f)
+      s.copy(compGraph = s.compGraph.copy(nodes = s.compGraph.nodes + n))
+    }
+    recomputeCompositorPreview()
+  }
+
+  fun moveCompNode(id: String, dx: Float, dy: Float) {
+    _uiState.update { s ->
+      s.copy(compGraph = s.compGraph.copy(nodes = s.compGraph.nodes.map { if (it.id == id) it.copy(x = it.x + dx, y = it.y + dy) else it }))
+    }
+  }
+
+  fun deleteCompNode(id: String) {
+    _uiState.update { s ->
+      s.copy(
+        compGraph = s.compGraph.copy(
+          nodes = s.compGraph.nodes.filterNot { it.id == id },
+          connections = s.compGraph.connections.filterNot { it.fromNodeId == id || it.toNodeId == id },
+        )
+      )
+    }
+    recomputeCompositorPreview()
+  }
+
+  fun updateCompNode(id: String, fn: (CompNode) -> CompNode) {
+    _uiState.update { s ->
+      s.copy(compGraph = s.compGraph.copy(nodes = s.compGraph.nodes.map { if (it.id == id) fn(it) else it }))
+    }
+    recomputeCompositorPreview()
+  }
+
+  fun connectCompNodes(fromId: String, toId: String) {
+    _uiState.update { s ->
+      val filtered = s.compGraph.connections.filterNot { it.toNodeId == toId }
+      s.copy(compGraph = s.compGraph.copy(connections = filtered + CompConnection(fromNodeId = fromId, toNodeId = toId)))
+    }
+    recomputeCompositorPreview()
+  }
+
+  fun disconnectCompInput(toId: String) {
+    _uiState.update { s ->
+      s.copy(compGraph = s.compGraph.copy(connections = s.compGraph.connections.filterNot { it.toNodeId == toId }))
+    }
+    recomputeCompositorPreview()
+  }
+
+  fun saveCompGraph(context: Context) {
+    val json = CompositorEngine.serializeToJson(_uiState.value.compGraph)
+    savedCompGraphJson = json
+    runCatching { File(context.filesDir, "saved_compositor.json").writeText(json) }
+    _uiState.update { it.copy(hasSavedCompGraph = true) }
+    showStatus("Saved compositor node setup")
+  }
+
+  fun loadCompGraph(context: Context) {
+    val json = savedCompGraphJson ?: runCatching { File(context.filesDir, "saved_compositor.json").readText() }.getOrNull() ?: return
+    val loaded = CompositorEngine.deserializeFromJson(json) ?: return
+    _uiState.update { it.copy(compGraph = loaded) }
+    recomputeCompositorPreview()
+    showStatus("Loaded compositor setup")
+  }
+
+  fun saveCompositedPng(context: Context) {
+    val bmp = _uiState.value.compPreviewBitmap ?: return
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        runCatching {
+          val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "polyforge_comp_${System.currentTimeMillis()}.png")
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/png")
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+              put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_PICTURES + "/POLYFORGE")
+            }
+          }
+          val uri = context.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Could not create image entry")
+          context.contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+        }
+      }
+      res.onSuccess { showStatus("Saved composite PNG to Pictures/POLYFORGE") }
+        .onFailure { showStatus("Save failed: ${it.message}") }
+    }
+  }
+
+  fun shareCompositedPng(context: Context) {
+    val bmp = _uiState.value.compPreviewBitmap ?: return
+    runCatching {
+      val outDir = File(context.filesDir, "exports").apply { mkdirs() }
+      val file = File(outDir, "polyforge_comp_share.png")
+      FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+      val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+      val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "image/png"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      context.startActivity(Intent.createChooser(intent, "Share Composite Render"))
+    }.onFailure { showStatus("Share failed: ${it.message}") }
+  }
+
+  // =========================================================================
+  // STEP 19 — ADVANCED SCENE MANAGEMENT
+  // =========================================================================
+  private fun syncCurrentSceneIntoSlots(state: StudioUiState): List<StudioSceneSlot> =
+    state.sceneSlots.map { slot ->
+      if (slot.id == state.activeSceneId) slot.copy(sceneData = state.sceneData, updatedAt = System.currentTimeMillis())
+      else slot
+    }
+
+  fun openSceneManager(context: Context) {
+    val synced = syncCurrentSceneIntoSlots(_uiState.value)
+    val saved = SceneManager.listSavedProjects(context.applicationContext)
+    _uiState.update { it.copy(showSceneManager = true, sceneSlots = synced, savedProjects = saved) }
+  }
+
+  fun closeSceneManager() { _uiState.update { it.copy(showSceneManager = false) } }
+
+  fun createNewSceneSlot() {
+    val s = _uiState.value
+    val synced = syncCurrentSceneIntoSlots(s)
+    val fresh = PrimitiveGeometry.createDefaultScene()
+    val slot = StudioSceneSlot(name = "Scene ${synced.size + 1}", sceneData = fresh)
+    _uiState.update {
+      it.copy(
+        sceneSlots = synced + slot,
+        activeSceneId = slot.id,
+        sceneData = fresh,
+        selectedObjectId = "obj_default_cube",
+        selectedObjectIds = setOf("obj_default_cube"),
+      )
+    }
+    showStatus("Created ${slot.name}")
+  }
+
+  fun switchSceneSlot(slotId: String) {
+    val s = _uiState.value
+    val synced = syncCurrentSceneIntoSlots(s)
+    val target = synced.firstOrNull { it.id == slotId } ?: return
+    val nextSel = target.sceneData.objects.firstOrNull { it.type == ObjectType.MESH }?.id
+    _uiState.update {
+      it.copy(
+        sceneSlots = synced,
+        activeSceneId = target.id,
+        sceneData = target.sceneData,
+        selectedObjectId = nextSel,
+        selectedObjectIds = setOfNotNull(nextSel),
+        showSceneManager = false,
+      )
+    }
+    showStatus("Switched to ${target.name}")
+  }
+
+  fun duplicateSceneSlot(slotId: String) {
+    val s = _uiState.value
+    val synced = syncCurrentSceneIntoSlots(s)
+    val target = synced.firstOrNull { it.id == slotId } ?: return
+    val copy = SceneManager.duplicateSceneSlot(target)
+    _uiState.update { it.copy(sceneSlots = synced + copy) }
+    showStatus("Duplicated ${target.name}")
+  }
+
+  fun renameSceneSlot(slotId: String, newName: String) {
+    val clean = newName.trim().ifBlank { return }
+    _uiState.update { s ->
+      s.copy(sceneSlots = s.sceneSlots.map { if (it.id == slotId) it.copy(name = clean) else it })
+    }
+  }
+
+  fun deleteSceneSlot(slotId: String) {
+    val s = _uiState.value
+    if (s.sceneSlots.size <= 1) return
+    val synced = syncCurrentSceneIntoSlots(s).filterNot { it.id == slotId }
+    val nextActive = if (s.activeSceneId == slotId) synced.first() else synced.first { it.id == s.activeSceneId }
+    _uiState.update {
+      it.copy(
+        sceneSlots = synced,
+        activeSceneId = nextActive.id,
+        sceneData = nextActive.sceneData,
+        selectedObjectId = nextActive.sceneData.objects.firstOrNull()?.id,
+      )
+    }
+    showStatus("Deleted scene")
+  }
+
+  fun toggleObjectLock(objectId: String) {
+    val cur = _uiState.value.sceneData
+    val next = SceneManager.toggleObjectLocked(cur, objectId)
+    val locked = next.findObject(objectId)?.locked == true
+    _uiState.update { it.copy(sceneData = next) }
+    showStatus(if (locked) "Object locked" else "Object unlocked")
+  }
+
+  fun setObjectParent(childId: String, parentId: String?) {
+    val cur = _uiState.value.sceneData
+    pushUndoSnapshot(cur)
+    val next = SceneManager.setObjectParent(cur, childId, parentId)
+    _uiState.update { it.copy(sceneData = next) }
+    showStatus(if (parentId == null) "Unparented object" else "Parent updated")
+  }
+
+  fun createCollection() {
+    _uiState.update { s ->
+      val synced = syncCurrentSceneIntoSlots(s)
+      val active = synced.firstOrNull { it.id == s.activeSceneId } ?: return@update s
+      val newCol = SceneCollection(name = "Col ${active.collections.size + 1}")
+      val nextSlots = synced.map { if (it.id == active.id) it.copy(collections = it.collections + newCol) else it }
+      s.copy(sceneSlots = nextSlots)
+    }
+    showStatus("Collection added")
+  }
+
+  fun assignObjectToCollection(objectId: String, collectionId: String) {
+    _uiState.update { s ->
+      val synced = syncCurrentSceneIntoSlots(s)
+      val nextSlots = synced.map { slot ->
+        if (slot.id == s.activeSceneId) slot.copy(collections = SceneManager.assignToCollection(slot.collections, objectId, collectionId))
+        else slot
+      }
+      s.copy(sceneSlots = nextSlots)
+    }
+    showStatus("Assigned object to collection")
+  }
+
+  fun toggleCollectionVisibility(collectionId: String) {
+    _uiState.update { s ->
+      val active = s.activeSceneSlot ?: return@update s
+      val (nextScene, nextCols) = SceneManager.toggleCollectionVisibility(s.sceneData, active.collections, collectionId)
+      val nextSlots = s.sceneSlots.map { if (it.id == active.id) it.copy(sceneData = nextScene, collections = nextCols) else it }
+      s.copy(sceneData = nextScene, sceneSlots = nextSlots)
+    }
+  }
+
+  fun toggleCollectionLock(collectionId: String) {
+    _uiState.update { s ->
+      val active = s.activeSceneSlot ?: return@update s
+      val (nextScene, nextCols) = SceneManager.toggleCollectionLocked(s.sceneData, active.collections, collectionId)
+      val nextSlots = s.sceneSlots.map { if (it.id == active.id) it.copy(sceneData = nextScene, collections = nextCols) else it }
+      s.copy(sceneData = nextScene, sceneSlots = nextSlots)
+    }
+  }
+
+  fun saveProjectBundle(context: Context) {
+    val appCtx = context.applicationContext
+    val s = _uiState.value
+    val synced = syncCurrentSceneIntoSlots(s)
+    val bundle = SceneProjectBundle(projectName = s.projectName, activeSceneId = s.activeSceneId, scenes = synced)
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { SceneManager.saveBundleToStorage(appCtx, bundle) }
+      res.onSuccess { file ->
+        val list = withContext(Dispatchers.IO) { SceneManager.listSavedProjects(appCtx) }
+        _uiState.update { it.copy(sceneSlots = synced, savedProjects = list) }
+        showStatus("Saved project (${file.name})")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Save failed: ${err.message}") }
+      }
+    }
+  }
+
+  fun openSavedProjectBundle(context: Context, fileName: String) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { SceneManager.loadBundleFromStorage(appCtx, fileName) }
+      res.onSuccess { bundle ->
+        val active = bundle.scenes.firstOrNull { it.id == bundle.activeSceneId } ?: bundle.scenes.first()
+        _uiState.update {
+          it.copy(
+            projectName = bundle.projectName,
+            sceneSlots = bundle.scenes,
+            activeSceneId = active.id,
+            sceneData = active.sceneData,
+            selectedObjectId = active.sceneData.objects.firstOrNull { o -> o.type == ObjectType.MESH }?.id,
+            showSceneManager = false,
+          )
+        }
+        showStatus("Reopened '${bundle.projectName}'")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Could not open project: ${err.message}") }
+      }
+    }
+  }
+
+  fun deleteSavedProject(context: Context, fileName: String) {
+    val appCtx = context.applicationContext
+    SceneManager.deleteSavedProject(appCtx, fileName)
+    _uiState.update { it.copy(savedProjects = SceneManager.listSavedProjects(appCtx)) }
+    showStatus("Deleted saved project")
+  }
+
+  // =========================================================================
+  // STEP 20 — AI 3D GENERATOR
+  // =========================================================================
+  fun openAi3DGenerator() { _uiState.update { it.copy(showAi3DGenerator = true) } }
+  fun closeAi3DGenerator() { _uiState.update { it.copy(showAi3DGenerator = false) } }
+
+  fun updateAi3DRequest(fn: (Ai3DGenerationRequest) -> Ai3DGenerationRequest) {
+    _uiState.update { it.copy(ai3dRequest = fn(it.ai3dRequest)) }
+  }
+
+  fun setAi3DReferenceImage(uri: Uri) {
+    _uiState.update { it.copy(ai3dRequest = it.ai3dRequest.copy(imageUri = uri)) }
+  }
+
+  fun startAi3DGeneration(context: Context) {
+    val appCtx = context.applicationContext
+    val req = _uiState.value.ai3dRequest
+    ai3dCancelled.set(false)
+    ai3dJob?.cancel()
+    _uiState.update { it.copy(ai3dStatus = Ai3DJobStatus(Ai3DJobState.SUBMITTING, progressPercent = 5, message = "Connecting…"), ai3dGeneratedAsset = null) }
+    ai3dJob = viewModelScope.launch {
+      try {
+        val result = Ai3DGeneratorEngine.generateModel(appCtx, req, ai3dCancelled, ai3dActiveCall) { status ->
+          _uiState.update { it.copy(ai3dStatus = status) }
+        }
+        result.onSuccess { asset ->
+          _uiState.update { it.copy(ai3dGeneratedAsset = asset) }
+          showStatus("AI 3D model ready (${asset.importResult.triangleCount} tris)")
+        }.onFailure { err ->
+          if (err is CancellationException) throw err
+          _uiState.update {
+            it.copy(ai3dStatus = Ai3DJobStatus(Ai3DJobState.FAILED, error = err.message ?: "Generation failed"))
+          }
+        }
+      } catch (_: CancellationException) {
+        _uiState.update { it.copy(ai3dStatus = Ai3DJobStatus(Ai3DJobState.CANCELLED, message = "Cancelled by user")) }
+      }
+    }
+  }
+
+  fun cancelAi3DGeneration() {
+    ai3dCancelled.set(true)
+    ai3dActiveCall.getAndSet(null)?.cancel()
+    ai3dJob?.cancel()
+  }
+
+  fun importAi3DToScene(asset: Ai3DGeneratedAsset) {
+    val ok = asset.importResult
+    val cur = _uiState.value.sceneData
+    pushUndoSnapshot(cur)
+    val nextScene = cur.copy(
+      objects = cur.objects + ok.objects,
+      materials = cur.materials + ok.materials,
+      textures = cur.textures + ok.textures,
+      animations = cur.animations + ok.animations,
+      skins = cur.skins + ok.skins,
+    )
+    _uiState.update {
+      it.copy(
+        sceneData = nextScene,
+        selectedObjectId = ok.rootObjectId,
+        selectedObjectIds = setOf(ok.rootObjectId),
+        showAi3DGenerator = false,
+      )
+    }
+    if (ok.worldBounds.isValid) frameBounds(ok.worldBounds)
+    showStatus("Imported AI model (${ok.triangleCount} tris)")
+  }
+
+  fun saveAi3DToAssetLibrary(context: Context, asset: Ai3DGeneratedAsset) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        AssetLibraryEngine.importModelBytesIntoLibrary(appCtx, asset.modelBytes, asset.fileName, AssetCategory.PROP)
+      }
+      res.onSuccess { entry ->
+        val next = withContext(Dispatchers.IO) { AssetLibraryEngine.loadCatalog(appCtx) }
+        _uiState.update { it.copy(assetEntries = next) }
+        showStatus("Saved '${entry.name}' to Asset Library")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Failed to save AI model: ${err.message}") }
+      }
+    }
+  }
+
+  // =========================================================================
+  // STEP 21 — ADVANCED MOTION CAPTURE SYSTEM
+  // =========================================================================
+
+  fun openMotionCapture(context: Context) {
+    val appCtx = context.applicationContext
+    val takes = MotionCaptureEngine.listSavedTakes(appCtx)
+    _uiState.update { it.copy(showMotionCapture = true, savedMocapTakes = takes) }
+  }
+
+  fun closeMotionCapture() {
+    _uiState.update { it.copy(showMotionCapture = false) }
+  }
+
+  fun onMocapTakeRecorded(take: MocapTake) {
+    _uiState.update {
+      it.copy(
+        activeMocapTake = take,
+        mocapRetargetSummary = "Captured ${take.frames.size} frames (${String.format(java.util.Locale.US, "%.2f", take.durationSec)}s).",
+      )
+    }
+    showStatus("Motion recorded (${take.frames.size} frames)")
+  }
+
+  fun smoothActiveMocapTake(alpha: Float) {
+    val cur = _uiState.value.activeMocapTake ?: return
+    val before = MotionCaptureEngine.averageJitter(cur)
+    val cleaned = MotionCaptureEngine.smoothTake(cur, alpha)
+    val after = MotionCaptureEngine.averageJitter(cleaned)
+    _uiState.update {
+      it.copy(
+        activeMocapTake = cleaned,
+        mocapRetargetSummary = String.format(java.util.Locale.US, "Smoothed jitter %.3f → %.3f", before, after),
+      )
+    }
+    showStatus("Smoothed motion take")
+  }
+
+  fun trimActiveMocapTake(startSec: Float, endSec: Float) {
+    val cur = _uiState.value.activeMocapTake ?: return
+    val trimmed = MotionCaptureEngine.trimTake(cur, startSec, endSec)
+    _uiState.update {
+      it.copy(
+        activeMocapTake = trimmed,
+        mocapRetargetSummary = String.format(java.util.Locale.US, "Trimmed to %d frames (%.2fs)", trimmed.frames.size, trimmed.durationSec),
+      )
+    }
+    showStatus("Trimmed motion take")
+  }
+
+  fun saveActiveMocapTake(context: Context) {
+    val take = _uiState.value.activeMocapTake ?: return
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { MotionCaptureEngine.saveTakeToStorage(appCtx, take) }
+      res.onSuccess {
+        val list = withContext(Dispatchers.IO) { MotionCaptureEngine.listSavedTakes(appCtx) }
+        _uiState.update { it.copy(savedMocapTakes = list) }
+        showStatus("Saved motion take '${take.name}'")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Failed to save take: ${err.message}") }
+      }
+    }
+  }
+
+  fun loadSavedMocapTake(context: Context, fileName: String) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { MotionCaptureEngine.loadTakeFromStorage(appCtx, fileName) }
+      res.onSuccess { take ->
+        _uiState.update { it.copy(activeMocapTake = take, mocapRetargetSummary = "Loaded '${take.name}' (${take.frames.size} frames)") }
+        showStatus("Loaded '${take.name}'")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Could not load take: ${err.message}") }
+      }
+    }
+  }
+
+  fun deleteSavedMocapTake(context: Context, fileName: String) {
+    val appCtx = context.applicationContext
+    MotionCaptureEngine.deleteTakeFromStorage(appCtx, fileName)
+    _uiState.update { it.copy(savedMocapTakes = MotionCaptureEngine.listSavedTakes(appCtx)) }
+    showStatus("Deleted motion take")
+  }
+
+  fun retargetActiveMocapToScene() {
+    val s = _uiState.value
+    val take = s.activeMocapTake ?: return
+    val res = MotionCaptureEngine.retargetToScene(take, s.sceneData)
+    res.onSuccess { ret ->
+      pushUndoSnapshot(s.sceneData)
+      val nextScene = s.sceneData.copy(animations = s.sceneData.animations + ret.clip)
+      val nextEnd = max(s.endFrame, (ret.clip.durationSec * s.timelineFps).roundToInt().coerceAtLeast(30))
+      _uiState.update {
+        it.copy(
+          sceneData = nextScene,
+          activeClipId = ret.clip.id,
+          endFrame = nextEnd,
+          currentFrame = 0f,
+          isTimelineOpen = true,
+          mocapRetargetSummary = "Applied '${ret.clip.name}' to ${ret.mappedBones.size} bones (${ret.skeletonSource}).",
+        )
+      }
+      showStatus("Retargeted ${ret.mappedBones.size} bones to Timeline")
+    }.onFailure { err ->
+      _uiState.update { it.copy(mocapRetargetSummary = err.message ?: "Retarget failed") }
+    }
+  }
+
+  fun exportActiveMocapTakeToUri(context: Context, uri: Uri) {
+    val take = _uiState.value.activeMocapTake ?: return
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val json = MotionCaptureEngine.serializeTakeToJson(take)
+      val res = withContext(Dispatchers.IO) { MotionCaptureEngine.exportJsonToUri(appCtx, uri, json) }
+      res.onSuccess { showStatus("Exported motion take JSON") }
+        .onFailure { err -> _uiState.update { it.copy(errorDialogMessage = "Export failed: ${err.message}") } }
+    }
+  }
+
+  fun exportActiveMocapClipToUri(context: Context, uri: Uri) {
+    val s = _uiState.value
+    val clip = s.activeMocapTake?.let { MotionCaptureEngine.retargetToScene(it, s.sceneData).getOrNull()?.clip } ?: s.activeClip ?: return
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val json = MotionCaptureEngine.serializeAnimationClipToJson(clip)
+      val res = withContext(Dispatchers.IO) { MotionCaptureEngine.exportJsonToUri(appCtx, uri, json) }
+      res.onSuccess { showStatus("Exported animation clip JSON") }
+        .onFailure { err -> _uiState.update { it.copy(errorDialogMessage = "Export failed: ${err.message}") } }
+    }
+  }
+
+  fun hasCompatibleSkeleton(): Boolean =
+    _uiState.value.sceneData.objects.any {
+      it.type == ObjectType.BONE ||
+        it.name.contains("hips", true) ||
+        it.name.contains("pelvis", true) ||
+        it.name.contains("spine", true)
+    }
+
+  // =========================================================================
+  // STEP 22 — ADVANCED SAVE, AUTO-SAVE, VERSIONING & CRASH RECOVERY
+  // =========================================================================
+
+  fun initializeSessionStorage(context: Context) {
+    val appCtx = context.applicationContext
+    appContextRef = appCtx
+    viewModelScope.launch {
+      val recovery = withContext(Dispatchers.IO) { ProjectRecoveryManager.checkRecoverySnapshot(appCtx) }
+      val versions = withContext(Dispatchers.IO) { ProjectRecoveryManager.listVersions(appCtx) }
+      val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+      _uiState.update {
+        it.copy(
+          pendingRecoverySnapshot = recovery,
+          projectVersions = versions,
+          storageSummary = usage,
+        )
+      }
+      restartAutoSaveLoop(appCtx)
+    }
+  }
+
+  private fun restartAutoSaveLoop(appCtx: Context) {
+    autoSaveJob?.cancel()
+    val interval = _uiState.value.autoSaveInterval
+    if (interval == AutoSaveInterval.OFF || interval.intervalMs <= 0L) return
+    autoSaveJob = viewModelScope.launch {
+      while (isActive) {
+        delay(interval.intervalMs)
+        if (_uiState.value.hasUnsavedChanges) {
+          performAutoSave(appCtx, keepVersion = false)
+        }
+      }
+    }
+  }
+
+  fun onAppPaused(context: Context) {
+    // Pause transient playback cleanly when backgrounded
+    if (_uiState.value.isPlaying) pausePlayback()
+    if (_uiState.value.isSeqPlaying) {
+      seqPlaybackJob?.cancel()
+      seqPlaybackJob = null
+      _uiState.update { it.copy(isSeqPlaying = false) }
+    }
+    val appCtx = context.applicationContext
+    appContextRef = appCtx
+    if (_uiState.value.hasUnsavedChanges) {
+      viewModelScope.launch { performAutoSave(appCtx, keepVersion = false) }
+    }
+  }
+
+  private suspend fun performAutoSave(appCtx: Context, keepVersion: Boolean) {
+    val s = _uiState.value
+    val synced = syncCurrentSceneIntoSlots(s)
+    val bundle = SceneProjectBundle(projectName = s.projectName, activeSceneId = s.activeSceneId, scenes = synced)
+    withContext(Dispatchers.IO) {
+      ProjectRecoveryManager.writeAutoSave(appCtx, bundle, keepVersionCopy = keepVersion)
+      ProjectRecoveryManager.markSessionDirty(appCtx)
+    }
+    val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+    _uiState.update { it.copy(storageSummary = usage) }
+  }
+
+  fun openRecoverySheet(context: Context) {
+    val appCtx = context.applicationContext
+    appContextRef = appCtx
+    viewModelScope.launch {
+      val versions = withContext(Dispatchers.IO) { ProjectRecoveryManager.listVersions(appCtx) }
+      val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+      _uiState.update { it.copy(showRecoverySheet = true, projectVersions = versions, storageSummary = usage) }
+    }
+  }
+
+  fun closeRecoverySheet() {
+    _uiState.update { it.copy(showRecoverySheet = false) }
+  }
+
+  fun setAutoSaveInterval(context: Context, interval: AutoSaveInterval) {
+    _uiState.update { it.copy(autoSaveInterval = interval) }
+    restartAutoSaveLoop(context.applicationContext)
+    showStatus(if (interval == AutoSaveInterval.OFF) "Auto-save turned off" else "Auto-save every ${interval.label}")
+  }
+
+  fun saveProjectVerified(context: Context, asName: String? = null, createVersion: Boolean = true) {
+    val appCtx = context.applicationContext
+    appContextRef = appCtx
+    val s = _uiState.value
+    val nextName = asName?.trim()?.ifBlank { s.projectName } ?: s.projectName
+    val synced = syncCurrentSceneIntoSlots(s)
+    val bundle = SceneProjectBundle(projectName = nextName, activeSceneId = s.activeSceneId, scenes = synced)
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { ProjectRecoveryManager.saveProjectWithBackup(appCtx, bundle, createVersion = createVersion) }
+      res.onSuccess {
+        val versions = withContext(Dispatchers.IO) { ProjectRecoveryManager.listVersions(appCtx) }
+        val saved = withContext(Dispatchers.IO) { SceneManager.listSavedProjects(appCtx) }
+        val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+        val report = withContext(Dispatchers.IO) { ProjectRecoveryManager.validateIntegrity(it.readText()) }
+        _uiState.update { st ->
+          st.copy(
+            projectName = nextName,
+            sceneSlots = synced,
+            hasUnsavedChanges = false,
+            lastSavedAt = bundle.savedAt,
+            projectVersions = versions,
+            savedProjects = saved,
+            storageSummary = usage,
+            lastIntegrityReport = report,
+          )
+        }
+        showStatus("Saved & verified '$nextName'")
+      }.onFailure { err ->
+        _uiState.update { st -> st.copy(errorDialogMessage = "Save failed: ${err.message}") }
+      }
+    }
+  }
+
+  fun createManualBackup(context: Context) {
+    val appCtx = context.applicationContext
+    val s = _uiState.value
+    val synced = syncCurrentSceneIntoSlots(s)
+    val bundle = SceneProjectBundle(projectName = s.projectName, activeSceneId = s.activeSceneId, scenes = synced)
+    viewModelScope.launch {
+      performAutoSave(appCtx, keepVersion = true)
+      val versions = withContext(Dispatchers.IO) { ProjectRecoveryManager.listVersions(appCtx) }
+      val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+      _uiState.update { it.copy(projectVersions = versions, storageSummary = usage) }
+      showStatus("Backup snapshot created (${bundle.scenes.size} scenes)")
+    }
+  }
+
+  fun verifyVersionIntegrity(context: Context, fileName: String) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val report = withContext(Dispatchers.IO) { ProjectRecoveryManager.verifyVersionFile(appCtx, fileName) }
+      _uiState.update { it.copy(lastIntegrityReport = report) }
+      showStatus(if (report.valid) "Integrity check passed" else "Integrity warning!")
+    }
+  }
+
+  fun restoreProjectVersion(context: Context, fileName: String) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { ProjectRecoveryManager.restoreVersion(appCtx, fileName) }
+      res.onSuccess { bundle ->
+        applyLoadedBundle(bundle, markSaved = true)
+        _uiState.update { it.copy(showRecoverySheet = false) }
+        showStatus("Restored '${bundle.projectName}' version")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Restore failed: ${err.message}") }
+      }
+    }
+  }
+
+  fun deleteProjectVersion(context: Context, fileName: String) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      withContext(Dispatchers.IO) { ProjectRecoveryManager.deleteVersion(appCtx, fileName) }
+      val versions = withContext(Dispatchers.IO) { ProjectRecoveryManager.listVersions(appCtx) }
+      val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+      _uiState.update { it.copy(projectVersions = versions, storageSummary = usage) }
+      showStatus("Deleted backup version")
+    }
+  }
+
+  fun pruneOldProjectVersions(context: Context, keepLatest: Int = 5) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val removed = withContext(Dispatchers.IO) { ProjectRecoveryManager.pruneOldVersions(appCtx, keepLatest) }
+      val versions = withContext(Dispatchers.IO) { ProjectRecoveryManager.listVersions(appCtx) }
+      val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+      _uiState.update { it.copy(projectVersions = versions, storageSummary = usage) }
+      showStatus("Removed $removed old backup(s)")
+    }
+  }
+
+  fun recoverPendingSnapshot(context: Context) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { ProjectRecoveryManager.restoreAutoSave(appCtx) }
+      res.onSuccess { bundle ->
+        applyLoadedBundle(bundle, markSaved = false)
+        _uiState.update { it.copy(pendingRecoverySnapshot = null, hasUnsavedChanges = true) }
+        showStatus("Recovered '${bundle.projectName}'")
+      }.onFailure { err ->
+        _uiState.update { it.copy(pendingRecoverySnapshot = null, errorDialogMessage = "Recovery failed: ${err.message}") }
+      }
+    }
+  }
+
+  fun discardPendingRecovery(context: Context) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch(Dispatchers.IO) { ProjectRecoveryManager.discardAutoSave(appCtx) }
+    _uiState.update { it.copy(pendingRecoverySnapshot = null) }
+    showStatus("Discarded recovery snapshot")
+  }
+
+  fun exportProjectToSafUri(context: Context, uri: Uri) {
+    val appCtx = context.applicationContext
+    val s = _uiState.value
+    val synced = syncCurrentSceneIntoSlots(s)
+    val bundle = SceneProjectBundle(projectName = s.projectName, activeSceneId = s.activeSceneId, scenes = synced)
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { ProjectRecoveryManager.exportProjectToUri(appCtx, uri, bundle) }
+      res.onSuccess { showStatus("Exported verified project file") }
+        .onFailure { err -> _uiState.update { it.copy(errorDialogMessage = "Export failed: ${err.message}") } }
+    }
+  }
+
+  fun importProjectFromSafUri(context: Context, uri: Uri) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) { ProjectRecoveryManager.importProjectFromUri(appCtx, uri) }
+      res.onSuccess { bundle ->
+        applyLoadedBundle(bundle, markSaved = true)
+        _uiState.update { it.copy(showRecoverySheet = false) }
+        showStatus("Imported '${bundle.projectName}'")
+      }.onFailure { err ->
+        _uiState.update { it.copy(errorDialogMessage = "Import failed: ${err.message}") }
+      }
+    }
+  }
+
+  private fun applyLoadedBundle(bundle: SceneProjectBundle, markSaved: Boolean) {
+    val active = bundle.scenes.firstOrNull { it.id == bundle.activeSceneId } ?: bundle.scenes.first()
+    undoStack.clear()
+    redoStack.clear()
+    _uiState.update {
+      it.copy(
+        projectName = bundle.projectName,
+        sceneSlots = bundle.scenes,
+        activeSceneId = active.id,
+        sceneData = active.sceneData,
+        selectedObjectId = active.sceneData.objects.firstOrNull { o -> o.type == ObjectType.MESH }?.id,
+        selectedObjectIds = setOfNotNull(active.sceneData.objects.firstOrNull { o -> o.type == ObjectType.MESH }?.id),
+        canUndo = false,
+        canRedo = false,
+        hasUnsavedChanges = !markSaved,
+        lastSavedAt = if (markSaved) bundle.savedAt else it.lastSavedAt,
+      )
+    }
+  }
+
+  // =========================================================================
+  // AI CONNECT HUB — CONTROLLED & UNDOABLE TOOL BRIDGE
+  // =========================================================================
+
+  fun buildSceneSummaryForAi(): String {
+    val s = _uiState.value
+    val objs = s.sceneData.objects.take(25).joinToString(", ") { "${it.name}(${it.type.name.lowercase()})" }
+    val mats = s.sceneData.materials.values.take(15).joinToString(", ") { it.name }
+    return "Project='${s.projectName}', Scene='${s.activeSceneSlot?.name ?: "Scene 1"}', Objects=[$objs], Materials=[$mats], Selected='${s.selectedObject?.name ?: "none"}', Frame=${s.currentFrame.toInt()}/${s.endFrame}"
+  }
+
+  private fun findSceneObjectByTarget(target: String): SceneObject? {
+    val s = _uiState.value
+    val clean = target.trim()
+    if (clean.isEmpty() || clean.equals("selected", true)) return s.selectedObject
+    return s.sceneData.findObject(clean)
+      ?: s.sceneData.objects.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+      ?: s.sceneData.objects.firstOrNull { it.name.contains(clean, ignoreCase = true) }
+  }
+
+  private fun jsonArrToVec3(arr: org.json.JSONArray?, fallback: Vec3): Vec3 {
+    if (arr == null || arr.length() < 3) return fallback
+    return Vec3(arr.optDouble(0, fallback.x.toDouble()).toFloat(), arr.optDouble(1, fallback.y.toDouble()).toFloat(), arr.optDouble(2, fallback.z.toDouble()).toFloat())
+  }
+
+  fun executeAiToolProposal(proposal: com.example.engine.aiconnect.AiToolProposal): String {
+    val p = proposal.params()
+    return when (proposal.toolName) {
+      "create_primitive" -> {
+        val kindName = p.optString("kind", "CUBE").uppercase(java.util.Locale.US)
+        val kind = runCatching { PrimitiveKind.valueOf(kindName) }.getOrDefault(PrimitiveKind.CUBE)
+        addPrimitive(kind)
+        val customName = p.optString("name", "").trim()
+        val createdId = _uiState.value.selectedObjectId
+        if (customName.isNotEmpty() && createdId != null) {
+          renameObject(createdId, customName)
+        }
+        "Created ${kind.name} '${customName.ifEmpty { kind.name }}' (undoable)"
+      }
+      "transform_object" -> {
+        val obj = findSceneObjectByTarget(p.optString("target", "selected")) ?: return "Target object not found"
+        pushUndoSnapshot(_uiState.value.sceneData)
+        val t = obj.transform
+        val next = t.copy(
+          position = jsonArrToVec3(p.optJSONArray("pos"), t.position),
+          rotationDeg = jsonArrToVec3(p.optJSONArray("rot"), t.rotationDeg),
+          scale = jsonArrToVec3(p.optJSONArray("scale"), t.scale),
+        )
+        updateObjectTransform(obj.id, next)
+        "Transformed '${obj.name}' (undoable)"
+      }
+      "create_material" -> {
+        val name = p.optString("name", "AI Material").trim().ifEmpty { "AI Material" }
+        val color = com.example.engine.aiconnect.PolyforgeAiToolBridge.parseHexColorRgb(p.optString("color", "#00D4E6"))
+        val metal = p.optDouble("metallic", 0.2).toFloat().coerceIn(0f, 1f)
+        val rough = p.optDouble("roughness", 0.4).toFloat().coerceIn(0f, 1f)
+        val cur = _uiState.value.sceneData
+        pushUndoSnapshot(cur)
+        val matId = "mat_ai_${UUID.randomUUID().toString().take(6)}"
+        val mat = MaterialData(id = matId, name = name, baseColor = color, metallic = metal, roughness = rough)
+        _uiState.update { it.copy(sceneData = cur.copy(materials = cur.materials + (matId to mat)), activeMaterialId = matId) }
+        "Created material '$name' (undoable)"
+      }
+      "assign_material" -> {
+        val obj = findSceneObjectByTarget(p.optString("target", "selected")) ?: return "Target object not found"
+        val matName = p.optString("materialName", "")
+        val mat = _uiState.value.sceneData.materials.values.firstOrNull { it.name.equals(matName, true) || it.id == matName }
+          ?: _uiState.value.activeMaterial
+          ?: return "Material not found"
+        selectObject(obj.id)
+        assignMaterialToSelected(mat.id)
+        "Assigned '${mat.name}' to '${obj.name}' (undoable)"
+      }
+      "add_camera" -> {
+        addCamera()
+        val camId = _uiState.value.selectedObjectId
+        if (camId != null) {
+          val name = p.optString("name", "").trim()
+          if (name.isNotEmpty()) renameObject(camId, name)
+          val camObj = _uiState.value.sceneData.findObject(camId)
+          if (camObj != null) {
+            val fl = p.optDouble("focalLengthMm", camObj.effectiveCamera.focalLengthMm.toDouble()).toFloat().coerceIn(12f, 200f)
+            updateCameraSettings(camId, camObj.effectiveCamera.copy(focalLengthMm = fl, fovDeg = CameraSettings.fovFromFocalLength(fl)))
+            if (p.has("pos") || p.has("rot")) {
+              updateObjectTransform(camId, camObj.transform.copy(
+                position = jsonArrToVec3(p.optJSONArray("pos"), camObj.transform.position),
+                rotationDeg = jsonArrToVec3(p.optJSONArray("rot"), camObj.transform.rotationDeg),
+              ))
+            }
+          }
+        }
+        "Added camera (undoable)"
+      }
+      "set_camera" -> {
+        val target = findSceneObjectByTarget(p.optString("target", "Camera"))
+          ?: _uiState.value.sceneData.cameras().firstOrNull()
+          ?: return "No camera found in scene"
+        pushUndoSnapshot(_uiState.value.sceneData)
+        val fl = p.optDouble("focalLengthMm", target.effectiveCamera.focalLengthMm.toDouble()).toFloat().coerceIn(12f, 200f)
+        updateCameraSettings(target.id, target.effectiveCamera.copy(focalLengthMm = fl, fovDeg = CameraSettings.fovFromFocalLength(fl)))
+        if (p.has("pos") || p.has("rot")) {
+          updateObjectTransform(target.id, target.transform.copy(
+            position = jsonArrToVec3(p.optJSONArray("pos"), target.transform.position),
+            rotationDeg = jsonArrToVec3(p.optJSONArray("rot"), target.transform.rotationDeg),
+          ))
+        }
+        "Updated camera '${target.name}' (undoable)"
+      }
+      "add_light" -> {
+        val typeStr = p.optString("lightType", "POINT").uppercase(java.util.Locale.US)
+        val type = runCatching { LightType.valueOf(typeStr) }.getOrDefault(LightType.POINT)
+        addLight(type)
+        val lightId = _uiState.value.selectedObjectId
+        val lightObj = _uiState.value.sceneData.findObject(lightId)
+        if (lightId != null && lightObj != null) {
+          val intensity = p.optDouble("intensity", lightObj.effectiveLight.intensity.toDouble()).toFloat().coerceIn(0f, 12f)
+          val rgb = if (p.has("color")) com.example.engine.aiconnect.PolyforgeAiToolBridge.parseHexColorRgb(p.optString("color")) else lightObj.effectiveLight.colorRgb
+          updateLightSettings(lightId, lightObj.effectiveLight.copy(intensity = intensity, colorRgb = floatArrayOf(rgb[0], rgb[1], rgb[2])))
+          if (p.has("pos")) {
+            updateObjectTransform(lightId, lightObj.transform.copy(position = jsonArrToVec3(p.optJSONArray("pos"), lightObj.transform.position)))
+          }
+        }
+        "Added ${type.label} light (undoable)"
+      }
+      "add_keyframe" -> {
+        val obj = findSceneObjectByTarget(p.optString("target", "selected")) ?: return "Target object not found"
+        val frame = p.optInt("frame", _uiState.value.currentFrame.toInt())
+        selectObject(obj.id)
+        scrubFrame(frame.toFloat())
+        addOrUpdateKeyframe()
+        "Added keyframe for '${obj.name}' at frame $frame (undoable)"
+      }
+      "create_scene" -> {
+        createNewSceneSlot()
+        val name = p.optString("name", "").trim()
+        if (name.isNotEmpty()) renameSceneSlot(_uiState.value.activeSceneId, name)
+        "Created new scene slot '${name.ifEmpty { _uiState.value.activeSceneSlot?.name ?: "Scene" }}'"
+      }
+      "rename_object" -> {
+        val obj = findSceneObjectByTarget(p.optString("target", "selected")) ?: return "Target object not found"
+        val newName = p.optString("newName", "").trim().ifEmpty { return "New name cannot be empty" }
+        renameObject(obj.id, newName)
+        "Renamed '${obj.name}' → '$newName' (undoable)"
+      }
+      "duplicate_object" -> {
+        val obj = findSceneObjectByTarget(p.optString("target", "selected")) ?: return "Target object not found"
+        duplicateObject(obj.id)
+        "Duplicated '${obj.name}' (undoable)"
+      }
+      "delete_object" -> {
+        val obj = findSceneObjectByTarget(p.optString("target", "selected")) ?: return "Target object not found"
+        deleteObject(obj.id)
+        "Deleted '${obj.name}' (tap Undo to restore)"
+      }
+      "list_assets" -> {
+        val count = _uiState.value.assetEntries.size
+        "Asset library currently tracks $count cached asset(s)."
+      }
+      else -> "Unsupported tool ignored"
+    }
+  }
+
+  override fun onCleared() {
+    autoSaveJob?.cancel()
+    playbackJob?.cancel()
+    statusJob?.cancel()
+    simLoopJob?.cancel()
+    seqPlaybackJob?.cancel()
+    seqExportCancelled.set(true)
+    seqExportJob?.cancel()
+    ai3dCancelled.set(true)
+    ai3dActiveCall.getAndSet(null)?.cancel()
+    ai3dJob?.cancel()
+    renderCancelled.set(true)
+    exportCancelled.set(true)
+    renderJob?.cancel()
+    exportJob?.cancel()
+    super.onCleared()
+  }
+}
