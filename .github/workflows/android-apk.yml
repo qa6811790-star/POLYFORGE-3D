@@ -1,0 +1,184 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build POLYFORGE APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses and install SDK 37
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null
+          set -o pipefail
+          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: Verify Gradle Wrapper files and version
+        shell: bash
+        run: |
+          for f in gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing required Gradle Wrapper file: $f"
+              exit 1
+            fi
+          done
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Ensure debug keystore exists for CI build
+        shell: bash
+        run: |
+          if [ ! -f debug.keystore ]; then
+            echo "debug.keystore not present in checkout; generating a standard temporary Android debug keystore for CI."
+            keytool -genkeypair \
+              -alias androiddebugkey \
+              -keypass android \
+              -keystore debug.keystore \
+              -storepass android \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000
+          fi
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          ./gradlew clean :app:assembleDebug --stacktrace
+
+      - name: Validate Debug APK
+        shell: bash
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK" ]; then
+            echo "::error::Debug APK missing or empty at $APK"
+            exit 1
+          fi
+          unzip -t "$APK" > /dev/null
+          echo "Debug APK size: $(stat -c%s "$APK") bytes"
+          echo "Debug APK SHA-256: $(sha256sum "$APK" | awk '{print $1}')"
+          EXPECTED_ID="com.aistudio.ai3dstudio.kqvxmz"
+          if [ -x "$ANDROID_HOME/build-tools/37.0.0/aapt2" ]; then
+            PKG=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump packagename "$APK")
+            echo "Detected applicationId: $PKG"
+            if [ "$PKG" != "$EXPECTED_ID" ]; then
+              echo "::error::Expected applicationId '$EXPECTED_ID', got '$PKG'"
+              exit 1
+            fi
+          fi
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyforge-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Check Release signing configuration
+        id: release_signing
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets detected; proceeding with Release APK build."
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Release APK build because RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, or KEY_PASSWORD secrets are not configured."
+          fi
+
+      - name: Decode Release keystore
+        if: steps.release_signing.outputs.available == 'true'
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/my-upload-key.jks"
+          chmod 600 "$RUNNER_TEMP/my-upload-key.jks"
+
+      - name: Build Release APK
+        if: steps.release_signing.outputs.available == 'true'
+        shell: bash
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Validate Release APK
+        if: steps.release_signing.outputs.available == 'true'
+        shell: bash
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$APK" ]; then
+            echo "::error::Release APK missing or empty at $APK"
+            exit 1
+          fi
+          unzip -t "$APK" > /dev/null
+          echo "Release APK size: $(stat -c%s "$APK") bytes"
+          echo "Release APK SHA-256: $(sha256sum "$APK" | awk '{print $1}')"
+          EXPECTED_ID="com.aistudio.ai3dstudio.kqvxmz"
+          if [ -x "$ANDROID_HOME/build-tools/37.0.0/aapt2" ]; then
+            PKG=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump packagename "$APK")
+            echo "Detected applicationId: $PKG"
+            if [ "$PKG" != "$EXPECTED_ID" ]; then
+              echo "::error::Expected applicationId '$EXPECTED_ID', got '$PKG'"
+              exit 1
+            fi
+          fi
+
+      - name: Upload Release APK artifact
+        if: steps.release_signing.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyforge-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove temporary Release keystore
+        if: always() && steps.release_signing.outputs.available == 'true'
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/my-upload-key.jks"
