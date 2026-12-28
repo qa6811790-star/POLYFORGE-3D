@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.engine.gl.ViewportSurface
 import com.example.engine.gltf.GltfLoader
+import com.example.engine.universal.ModelFormat
 import com.example.engine.scene.GizmoAxis
 import com.example.engine.scene.SelectionMode
 import com.example.ui.components.AddMeshSheet
@@ -76,6 +77,7 @@ import com.example.ui.components.AiConnectHubSheet
 import com.example.ui.components.MotionCaptureSheet
 import com.example.ui.components.ProjectRecoverySheet
 import com.example.ui.components.RecoveryPromptDialog
+import com.example.ui.components.UniversalImportExportSheet
 import com.example.ui.components.ViewportStatsOverlay
 import com.example.ui.viewmodel.AiConnectViewModel
 import com.example.ui.theme.AxisBlue
@@ -106,11 +108,33 @@ fun StudioScreen(
     if (uri != null) aiConnectViewModel.attachImageUri(context, uri)
   }
 
-  // Android SAF document picker for .glb / .gltf models
+  // Android SAF document picker for Universal 3D models (signature-detected)
   val openModelLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
   ) { uri ->
     if (uri != null) viewModel.importModel(context, uri)
+  }
+
+  // Optional SAF directory grant for resolving external .bin / .mtl / texture files
+  val openDepsFolderLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocumentTree(),
+  ) { treeUri ->
+    if (treeUri != null) {
+      try {
+        context.contentResolver.takePersistableUriPermission(
+          treeUri,
+          android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        )
+      } catch (_: Exception) {}
+      viewModel.setImportDependencyFolder(treeUri)
+    }
+  }
+
+  // Dynamic SAF exporter launcher for any enabled exportable 3D format
+  val exportModelLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("*/*"),
+  ) { uri ->
+    if (uri != null) viewModel.startUniversalExport(context, uri)
   }
 
   // Zero-permission Android Photo Picker for Base Color textures & Normal Maps
@@ -208,7 +232,7 @@ fun StudioScreen(
 
   val launchModelPicker: () -> Unit = {
     if (!state.isImporting) {
-      openModelLauncher.launch(GltfLoader.SUPPORTED_MIME_TYPES)
+      openModelLauncher.launch(ModelFormat.safImportMimeTypes)
     }
   }
 
@@ -263,6 +287,7 @@ fun StudioScreen(
         onOpenAi3D = { viewModel.openAi3DGenerator() },
         onOpenAiHub = { aiConnectViewModel.openHub(context) },
         onOpenRender = { viewModel.openRenderExportSheet(context) },
+        onOpenImportExport = { viewModel.openImportExportSheet() },
       )
 
       Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -522,6 +547,42 @@ fun StudioScreen(
         onDismiss = { viewModel.closeTexturePainter() },
       )
     }
+  }
+
+  if (state.showImportExportSheet) {
+    UniversalImportExportSheet(
+      projectName = state.projectName,
+      sceneObjectCount = state.sceneData.objects.size,
+      hasSelectedObject = state.selectedObjectId != null,
+      isImporting = state.isImporting,
+      importFileName = state.importFileName,
+      importProgress = state.universalImportProgress,
+      lastDetectedFormat = state.lastDetectedFormat,
+      lastImportSummary = state.lastImportSummary,
+      lastImportWarnings = state.lastImportWarnings,
+      lastImportError = state.lastImportError,
+      linkedFolderUri = state.universalImportTreeUri,
+      isExporting = state.isUniversalExporting,
+      exportProgress = state.universalExportProgress,
+      selectedExportFormat = state.pendingExportFormat,
+      exportOptions = state.pendingExportOptions,
+      lastExportMessage = state.lastExportMessage,
+      lastExportError = state.lastExportError,
+      lastExportWarnings = state.lastExportWarnings,
+      onPickImportFile = launchModelPicker,
+      onPickDependencyFolder = { openDepsFolderLauncher.launch(null) },
+      onClearDependencyFolder = { viewModel.setImportDependencyFolder(null) },
+      onCancelImport = { viewModel.cancelModelImport() },
+      onSelectExportFormat = { viewModel.setPendingExportFormat(it) },
+      onUpdateExportOptions = { viewModel.updatePendingExportOptions(it) },
+      onTriggerExport = { format ->
+        viewModel.setPendingExportFormat(format)
+        val safeBase = state.projectName.ifBlank { "polyforge_scene" }.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        exportModelLauncher.launch("${safeBase}.${format.primaryExtension}")
+      },
+      onCancelExport = { viewModel.cancelUniversalExport() },
+      onDismiss = { viewModel.closeImportExportSheet() },
+    )
   }
 
   if (state.showRenderExportSheet) {

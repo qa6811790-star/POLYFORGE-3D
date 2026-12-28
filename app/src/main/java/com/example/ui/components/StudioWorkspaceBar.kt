@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +62,7 @@ fun StudioWorkspaceBar(
   onOpenAi3D: () -> Unit,
   onOpenAiHub: () -> Unit,
   onOpenRender: () -> Unit,
+  onOpenImportExport: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   Box(modifier = modifier.fillMaxWidth().background(StudioBg.copy(alpha = 0.94f))) {
@@ -74,6 +76,7 @@ fun StudioWorkspaceBar(
     ) {
       WorkspaceChip(Icons.Rounded.Layers, activeSceneName, onOpenScenes, "ws_scenes_button", highlight = false)
       WorkspaceChip(Icons.Rounded.Save, if (hasUnsavedChanges) "Save*" else "Save", onOpenSaveRecovery, "ws_save_button", highlight = hasUnsavedChanges, useWarningTint = hasUnsavedChanges)
+      WorkspaceChip(Icons.Rounded.SwapHoriz, "3D I/O", onOpenImportExport, "ws_universal_io_button", highlight = true)
       WorkspaceChip(Icons.Rounded.Hub, "AI Hub", onOpenAiHub, "ws_ai_hub_button", highlight = true)
       WorkspaceChip(Icons.Rounded.AccessibilityNew, "Mocap", onOpenMocap, "ws_mocap_button", highlight = false)
       WorkspaceChip(Icons.Rounded.Inventory2, "Assets", onOpenAssets, "ws_assets_button", highlight = false)

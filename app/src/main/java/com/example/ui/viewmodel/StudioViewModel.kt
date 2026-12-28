@@ -118,6 +118,17 @@ import com.example.engine.scene.ProjectRecoveryManager
 import com.example.engine.scene.ProjectVersionMeta
 import com.example.engine.scene.RecoverySnapshotInfo
 import com.example.engine.scene.StorageUsageSummary
+import com.example.engine.universal.ExportOptions
+import com.example.engine.universal.FormatDetectionResult
+import com.example.engine.universal.ModelFormat
+import com.example.engine.universal.Universal3DExporter
+import com.example.engine.universal.Universal3DImporter
+import com.example.engine.universal.UniversalExportProgress
+import com.example.engine.universal.UniversalExportResult
+import com.example.engine.universal.UniversalImportProgress
+import com.example.engine.universal.UniversalImportResult
+import com.example.engine.universal.UniversalImportStage
+import com.example.engine.universal.UniversalImportSummary
 import okhttp3.Call
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -242,6 +253,21 @@ data class StudioUiState(
   val storageSummary: StorageUsageSummary = StorageUsageSummary(0L, 0L, 0L, 0),
   val lastIntegrityReport: IntegrityReport? = null,
   val pendingRecoverySnapshot: RecoverySnapshotInfo? = null,
+  // Universal 3D Import / Export System
+  val showImportExportSheet: Boolean = false,
+  val universalImportProgress: UniversalImportProgress? = null,
+  val lastImportSummary: UniversalImportSummary? = null,
+  val lastImportWarnings: List<String> = emptyList(),
+  val lastImportError: String? = null,
+  val lastDetectedFormat: FormatDetectionResult? = null,
+  val universalImportTreeUri: Uri? = null,
+  val isUniversalExporting: Boolean = false,
+  val universalExportProgress: UniversalExportProgress? = null,
+  val lastExportMessage: String? = null,
+  val lastExportError: String? = null,
+  val lastExportWarnings: List<String> = emptyList(),
+  val pendingExportFormat: ModelFormat = ModelFormat.GLB,
+  val pendingExportOptions: ExportOptions = ExportOptions(),
 ) {
   val activeSceneSlot: StudioSceneSlot?
     get() = sceneSlots.firstOrNull { it.id == activeSceneId } ?: sceneSlots.firstOrNull()
@@ -276,6 +302,8 @@ class StudioViewModel : ViewModel() {
   private var simLoopJob: Job? = null
   private var importJob: Job? = null
   private val importCancelled = AtomicBoolean(false)
+  private var universalExportJob: Job? = null
+  private val universalExportCancelled = AtomicBoolean(false)
   private val renderCancelled = AtomicBoolean(false)
   private val exportCancelled = AtomicBoolean(false)
   private val physicsWorldEngine = PhysicsWorld()
@@ -1000,8 +1028,8 @@ class StudioViewModel : ViewModel() {
     showStatus("Scene reset")
   }
 
-  // Real GLB / GLTF import preserving skins, bones, materials, normal maps & animations
-  fun importModel(context: Context, uri: Uri, safDirectoryTreeUri: Uri? = null) {
+  // Universal 3D Import (GLB, GLTF, OBJ, STL, PLY, OFF, DAE, 3MF, X3D, USDA, ASCII FBX, VOX, ASCII DXF)
+  fun importModel(context: Context, uri: Uri, safDirectoryTreeUri: Uri? = _uiState.value.universalImportTreeUri) {
     if (_uiState.value.isImporting || importJob?.isActive == true) {
       showStatus("A model import is already in progress")
       return
@@ -1021,28 +1049,62 @@ class StudioViewModel : ViewModel() {
           stage = com.example.engine.gltf.GltfImportStage.READING,
           detail = displayName,
         ),
+        universalImportProgress = UniversalImportProgress(
+          stage = UniversalImportStage.READING,
+          detail = displayName,
+        ),
+        lastImportError = null,
+        lastImportWarnings = emptyList(),
         errorDialogMessage = null,
       )
     }
     importJob = viewModelScope.launch {
       try {
         val result = withContext(Dispatchers.IO) {
-          GltfLoader.loadFromUri(
+          Universal3DImporter.importFromUri(
             context = appCtx,
             uri = uri,
             safDirectoryTreeUri = safDirectoryTreeUri,
             isCancelled = { importCancelled.get() || !isActive },
             onProgress = { progress ->
               if (!importCancelled.get()) {
+                val legacyStage = when (progress.stage) {
+                  UniversalImportStage.READING -> com.example.engine.gltf.GltfImportStage.READING
+                  UniversalImportStage.DETECTING,
+                  UniversalImportStage.VALIDATING -> com.example.engine.gltf.GltfImportStage.VALIDATING
+                  UniversalImportStage.PARSING -> com.example.engine.gltf.GltfImportStage.PARSING_GEOMETRY
+                  UniversalImportStage.CONVERTING -> com.example.engine.gltf.GltfImportStage.LOADING_MATERIALS
+                  UniversalImportStage.LOADING_TEXTURES -> com.example.engine.gltf.GltfImportStage.LOADING_TEXTURES
+                  UniversalImportStage.BUILDING_SCENE -> com.example.engine.gltf.GltfImportStage.BUILDING_SCENE
+                  UniversalImportStage.COMPLETED -> com.example.engine.gltf.GltfImportStage.COMPLETED
+                }
                 _uiState.update { cur ->
-                  if (cur.isImporting) cur.copy(importProgress = progress) else cur
+                  if (cur.isImporting) {
+                    cur.copy(
+                      universalImportProgress = progress,
+                      importProgress = GltfImportProgress(
+                        stage = legacyStage,
+                        detail = if (progress.detectedFormat != null) {
+                          "${progress.detectedFormat.primaryExtension.uppercase()} • ${progress.detail}"
+                        } else {
+                          progress.detail
+                        },
+                        bytesRead = progress.bytesRead,
+                        totalBytes = progress.totalBytes,
+                        completedUnits = progress.completedUnits,
+                        totalUnits = progress.totalUnits,
+                      ),
+                    )
+                  } else {
+                    cur
+                  }
                 }
               }
             },
           )
         }
         if (importCancelled.get() || !isActive) {
-          if (result is GltfImportResult.Success) {
+          if (result is UniversalImportResult.Success) {
             result.textures.values.forEach { tex ->
               try {
                 if (!tex.bitmap.isRecycled) tex.bitmap.recycle()
@@ -1053,10 +1115,24 @@ class StudioViewModel : ViewModel() {
           return@launch
         }
         when (result) {
-          is GltfImportResult.Error -> {
-            _uiState.update { it.copy(errorDialogMessage = result.message) }
+          is UniversalImportResult.Error -> {
+            _uiState.update {
+              it.copy(
+                errorDialogMessage = result.message,
+                lastImportError = result.message,
+                lastImportWarnings = result.warnings,
+                lastDetectedFormat = result.detectedFormat?.let { fmt ->
+                  FormatDetectionResult(
+                    format = fmt,
+                    confidence = "error",
+                    detail = result.message,
+                    isSupportedForImport = fmt.canImport,
+                  )
+                },
+              )
+            }
           }
-          is GltfImportResult.Success -> {
+          is UniversalImportResult.Success -> {
             val cur = _uiState.value.sceneData
             val nextScene = cur.copy(
               objects = cur.objects + result.objects,
@@ -1072,6 +1148,7 @@ class StudioViewModel : ViewModel() {
             } else {
               _uiState.value.endFrame
             }
+            val summary = result.toSummary()
             _uiState.update {
               it.copy(
                 sceneData = nextScene,
@@ -1088,18 +1165,27 @@ class StudioViewModel : ViewModel() {
                 startFrame = 0,
                 endFrame = nextEnd,
                 isTimelineOpen = if (firstClip != null) true else it.isTimelineOpen,
+                lastImportSummary = summary,
+                lastImportWarnings = result.warnings,
+                lastImportError = null,
+                lastDetectedFormat = FormatDetectionResult(
+                  format = result.detectedFormat,
+                  confidence = "verified",
+                  detail = result.detectionDetail,
+                  isSupportedForImport = true,
+                ),
               )
             }
             if (_uiState.value.settings.autoFrameImports && result.worldBounds.isValid) {
               frameBounds(result.worldBounds)
             }
             val msg = buildString {
-              append("Imported ${result.fileName} (${result.triangleCount} tris")
-              if (result.textureCount > 0) append(", ${result.textureCount} tex")
+              append("Imported ${result.fileName} [${result.detectedFormat.primaryExtension.uppercase()}] (${result.triangleCount} tris")
+              if (result.textures.isNotEmpty()) append(", ${result.textures.size} tex")
               if (result.skins.isNotEmpty()) append(", rigged")
               if (result.animations.isNotEmpty()) append(", ${result.animations.size} anim")
               append(")")
-              if (!result.warning.isNullOrBlank()) append(" • ${result.warning}")
+              if (result.warnings.isNotEmpty()) append(" • ${result.warnings.size} warning(s)")
             }
             showStatus(msg)
           }
@@ -1108,17 +1194,11 @@ class StudioViewModel : ViewModel() {
         showStatus("Model import cancelled")
       } catch (_: OutOfMemoryError) {
         System.gc()
-        _uiState.update {
-          it.copy(
-            errorDialogMessage = "Not enough memory to import \"$displayName\". Try a smaller model or lower-resolution textures.",
-          )
-        }
+        val msg = "Not enough memory to import \"$displayName\". Try a smaller model or lower-resolution textures."
+        _uiState.update { it.copy(errorDialogMessage = msg, lastImportError = msg) }
       } catch (t: Throwable) {
-        _uiState.update {
-          it.copy(
-            errorDialogMessage = "Could not import \"$displayName\": ${t.message ?: t.javaClass.simpleName}",
-          )
-        }
+        val msg = "Could not import \"$displayName\": ${t.message ?: t.javaClass.simpleName}"
+        _uiState.update { it.copy(errorDialogMessage = msg, lastImportError = msg) }
       } finally {
         importJob = null
         _uiState.update {
@@ -1126,6 +1206,7 @@ class StudioViewModel : ViewModel() {
             isImporting = false,
             importFileName = null,
             importProgress = null,
+            universalImportProgress = null,
           )
         }
       }
@@ -1136,6 +1217,133 @@ class StudioViewModel : ViewModel() {
     if (!_uiState.value.isImporting && importJob?.isActive != true) return
     importCancelled.set(true)
     importJob?.cancel()
+  }
+
+  fun openImportExportSheet() {
+    _uiState.update { it.copy(showImportExportSheet = true) }
+  }
+
+  fun closeImportExportSheet() {
+    _uiState.update { it.copy(showImportExportSheet = false) }
+  }
+
+  fun setImportDependencyFolder(treeUri: Uri?) {
+    _uiState.update { it.copy(universalImportTreeUri = treeUri) }
+    if (treeUri != null) {
+      showStatus("Linked folder for external .bin / .mtl / texture dependencies")
+    }
+  }
+
+  fun setPendingExportFormat(format: ModelFormat) {
+    _uiState.update {
+      it.copy(
+        pendingExportFormat = format,
+        lastExportMessage = null,
+        lastExportError = null,
+        lastExportWarnings = emptyList(),
+      )
+    }
+  }
+
+  fun updatePendingExportOptions(options: ExportOptions) {
+    _uiState.update { it.copy(pendingExportOptions = options) }
+  }
+
+  fun startUniversalExport(
+    context: Context,
+    uri: Uri,
+    format: ModelFormat = _uiState.value.pendingExportFormat,
+    options: ExportOptions = _uiState.value.pendingExportOptions,
+  ) {
+    if (_uiState.value.isUniversalExporting || universalExportJob?.isActive == true) {
+      showStatus("A 3D export is already running")
+      return
+    }
+    val appCtx = context.applicationContext
+    val sceneSnapshot = _uiState.value.sceneData
+    val baseName = _uiState.value.projectName.ifBlank { "polyforge_scene" }
+    val resolvedOptions = options.copy(selectedObjectId = _uiState.value.selectedObjectId)
+    universalExportCancelled.set(false)
+    _uiState.update {
+      it.copy(
+        isUniversalExporting = true,
+        universalExportProgress = UniversalExportProgress(
+          stage = com.example.engine.universal.UniversalExportStage.PREPARING,
+          detail = "Preparing ${format.displayName}...",
+          format = format,
+        ),
+        lastExportMessage = null,
+        lastExportError = null,
+        lastExportWarnings = emptyList(),
+      )
+    }
+    universalExportJob = viewModelScope.launch {
+      try {
+        val result = withContext(Dispatchers.IO) {
+          Universal3DExporter.exportToUri(
+            context = appCtx,
+            uri = uri,
+            scene = sceneSnapshot,
+            baseName = baseName,
+            format = format,
+            options = resolvedOptions,
+            onProgress = { progress ->
+              if (!universalExportCancelled.get()) {
+                _uiState.update { cur ->
+                  if (cur.isUniversalExporting) cur.copy(universalExportProgress = progress) else cur
+                }
+              }
+            },
+          )
+        }
+        if (universalExportCancelled.get() || !isActive) {
+          showStatus("3D export cancelled")
+          return@launch
+        }
+        when (result) {
+          is UniversalExportResult.Success -> {
+            val kb = (result.bytes.size / 1024.0)
+            val sizeLabel = if (kb >= 1024.0) String.format("%.2f MB", kb / 1024.0) else String.format("%.0f KB", kb.coerceAtLeast(1.0))
+            val msg = "Exported ${result.fileName} ($sizeLabel, ${result.triangleCount} tris, ${result.objectCount} obj)"
+            _uiState.update {
+              it.copy(
+                lastExportMessage = msg,
+                lastExportError = null,
+                lastExportWarnings = result.warnings,
+              )
+            }
+            showStatus(msg)
+          }
+          is UniversalExportResult.Error -> {
+            _uiState.update {
+              it.copy(
+                lastExportError = result.message,
+                lastExportMessage = null,
+              )
+            }
+            showStatus(result.message)
+          }
+        }
+      } catch (_: CancellationException) {
+        showStatus("3D export cancelled")
+      } catch (t: Throwable) {
+        val msg = "Export failed: ${t.message ?: t.javaClass.simpleName}"
+        _uiState.update { it.copy(lastExportError = msg) }
+      } finally {
+        universalExportJob = null
+        _uiState.update {
+          it.copy(
+            isUniversalExporting = false,
+            universalExportProgress = null,
+          )
+        }
+      }
+    }
+  }
+
+  fun cancelUniversalExport() {
+    universalExportCancelled.set(true)
+    universalExportJob?.cancel()
   }
 
   // STEP 6: Character Animation, Keyframes, FPS, Speed, Start/End Frame
@@ -3440,6 +3648,8 @@ class StudioViewModel : ViewModel() {
     simLoopJob?.cancel()
     importCancelled.set(true)
     importJob?.cancel()
+    universalExportCancelled.set(true)
+    universalExportJob?.cancel()
     seqPlaybackJob?.cancel()
     seqExportCancelled.set(true)
     seqExportJob?.cancel()
