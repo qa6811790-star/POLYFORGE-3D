@@ -21,6 +21,8 @@ import kotlin.math.sqrt
  */
 object MeshEditor {
 
+  private const val MAX_MODELING_OUTPUT_TRIS = 60_000
+
   /**
    * Extrudes selected faces (or all faces if none selected) outward along their face normals.
    */
@@ -30,13 +32,15 @@ object MeshEditor {
     distance: Float = 0.32f,
   ): Pair<MeshPrimitive, Set<Int>> {
     val triCount = prim.triangleCount
-    if (triCount == 0) return prim to emptySet()
+    val vCount = prim.vertexCount
+    if (triCount == 0 || vCount == 0 || prim.positions.size < vCount * 3) return prim to emptySet()
     val faces = if (selectedFaces.isEmpty()) (0 until triCount).toSet() else selectedFaces.filter { it in 0 until triCount }.toSet()
     if (faces.isEmpty()) return prim to emptySet()
+    if (triCount + faces.size * 6L > MAX_MODELING_OUTPUT_TRIS) return prim to emptySet()
 
     val pos = prim.positions.toMutableList()
-    val norm = prim.normals.toMutableList()
-    val uv = prim.uvs?.toMutableList() ?: MutableList(prim.vertexCount * 2) { 0f }
+    val norm = normalizedArrayCopy(prim.normals, vCount * 3).toMutableList()
+    val uv = prim.uvs?.takeIf { it.size >= vCount * 2 }?.toMutableList() ?: MutableList(vCount * 2) { 0f }
     val idx = ArrayList<Int>(prim.indices.size + faces.size * 18)
     val newSelectedFaces = linkedSetOf<Int>()
 
@@ -44,6 +48,7 @@ object MeshEditor {
       val i0 = prim.indices[t * 3]
       val i1 = prim.indices[t * 3 + 1]
       val i2 = prim.indices[t * 3 + 2]
+      if (i0 !in 0 until vCount || i1 !in 0 until vCount || i2 !in 0 until vCount) continue
 
       if (t !in faces) {
         idx.add(i0); idx.add(i1); idx.add(i2)
@@ -94,14 +99,16 @@ object MeshEditor {
     amount: Float = 0.24f,
   ): Pair<MeshPrimitive, Set<Int>> {
     val triCount = prim.triangleCount
-    if (triCount == 0) return prim to emptySet()
+    val vCount = prim.vertexCount
+    if (triCount == 0 || vCount == 0 || prim.positions.size < vCount * 3) return prim to emptySet()
     val faces = if (selectedFaces.isEmpty()) (0 until triCount).toSet() else selectedFaces.filter { it in 0 until triCount }.toSet()
     if (faces.isEmpty()) return prim to emptySet()
+    if (triCount + faces.size * 6L > MAX_MODELING_OUTPUT_TRIS) return prim to emptySet()
     val k = amount.coerceIn(0.05f, 0.72f)
 
     val pos = prim.positions.toMutableList()
-    val norm = prim.normals.toMutableList()
-    val uv = prim.uvs?.toMutableList() ?: MutableList(prim.vertexCount * 2) { 0f }
+    val norm = normalizedArrayCopy(prim.normals, vCount * 3).toMutableList()
+    val uv = prim.uvs?.takeIf { it.size >= vCount * 2 }?.toMutableList() ?: MutableList(vCount * 2) { 0f }
     val idx = ArrayList<Int>(prim.indices.size + faces.size * 18)
     val newSelectedFaces = linkedSetOf<Int>()
 
@@ -109,6 +116,7 @@ object MeshEditor {
       val i0 = prim.indices[t * 3]
       val i1 = prim.indices[t * 3 + 1]
       val i2 = prim.indices[t * 3 + 2]
+      if (i0 !in 0 until vCount || i1 !in 0 until vCount || i2 !in 0 until vCount) continue
 
       if (t !in faces) {
         idx.add(i0); idx.add(i1); idx.add(i2)
@@ -166,14 +174,16 @@ object MeshEditor {
     liftDistance: Float = 0.12f,
   ): Pair<MeshPrimitive, Set<Int>> {
     val triCount = prim.triangleCount
-    if (triCount == 0) return prim to emptySet()
+    val vCount = prim.vertexCount
+    if (triCount == 0 || vCount == 0 || prim.positions.size < vCount * 3) return prim to emptySet()
     val faces = if (selectedFaces.isEmpty()) (0 until triCount).toSet() else selectedFaces.filter { it in 0 until triCount }.toSet()
     if (faces.isEmpty()) return prim to emptySet()
+    if (triCount + faces.size * 6L > MAX_MODELING_OUTPUT_TRIS) return prim to emptySet()
     val k = insetAmount.coerceIn(0.05f, 0.5f)
 
     val pos = prim.positions.toMutableList()
-    val norm = prim.normals.toMutableList()
-    val uv = prim.uvs?.toMutableList() ?: MutableList(prim.vertexCount * 2) { 0f }
+    val norm = normalizedArrayCopy(prim.normals, vCount * 3).toMutableList()
+    val uv = prim.uvs?.takeIf { it.size >= vCount * 2 }?.toMutableList() ?: MutableList(vCount * 2) { 0f }
     val idx = ArrayList<Int>(prim.indices.size + faces.size * 18)
     val newSelectedFaces = linkedSetOf<Int>()
 
@@ -181,6 +191,7 @@ object MeshEditor {
       val i0 = prim.indices[t * 3]
       val i1 = prim.indices[t * 3 + 1]
       val i2 = prim.indices[t * 3 + 2]
+      if (i0 !in 0 until vCount || i1 !in 0 until vCount || i2 !in 0 until vCount) continue
 
       if (t !in faces) {
         idx.add(i0); idx.add(i1); idx.add(i2)
@@ -285,12 +296,15 @@ object MeshEditor {
       val world = scene.worldMatrix(obj.id, cache)
       for (prim in obj.primitives) {
         val bakedPos = FloatArray(prim.positions.size)
-        val bakedNorm = FloatArray(prim.normals.size)
+        val bakedNorm = FloatArray(prim.positions.size)
         var i = 0
         while (i + 2 < prim.positions.size) {
           val wp = Mat4.transformPoint(world, Vec3(prim.positions[i], prim.positions[i + 1], prim.positions[i + 2])) - pivot
           bakedPos[i] = wp.x; bakedPos[i + 1] = wp.y; bakedPos[i + 2] = wp.z
-          val wn = Mat4.transformDirection(world, Vec3(prim.normals[i], prim.normals[i + 1], prim.normals[i + 2])).normalized()
+          val nx = if (i + 2 < prim.normals.size) prim.normals[i] else 0f
+          val ny = if (i + 2 < prim.normals.size) prim.normals[i + 1] else 1f
+          val nz = if (i + 2 < prim.normals.size) prim.normals[i + 2] else 0f
+          val wn = Mat4.transformDirection(world, Vec3(nx, ny, nz)).normalized()
           bakedNorm[i] = wn.x; bakedNorm[i + 1] = wn.y; bakedNorm[i + 2] = wn.z
           i += 3
         }
@@ -389,13 +403,22 @@ object MeshEditor {
     val uv = ArrayList<Float>()
     val newIdx = IntArray(subIndices.size)
 
+    val vCount = prim.vertexCount
     for (i in subIndices.indices) {
       val oldV = subIndices[i]
+      if (oldV !in 0 until vCount) {
+        newIdx[i] = 0
+        continue
+      }
       newIdx[i] = remap.getOrPut(oldV) {
         val nextId = pos.size / 3
         val b = oldV * 3
         pos.add(prim.positions[b]); pos.add(prim.positions[b + 1]); pos.add(prim.positions[b + 2])
-        norm.add(prim.normals[b]); norm.add(prim.normals[b + 1]); norm.add(prim.normals[b + 2])
+        if (b + 2 < prim.normals.size) {
+          norm.add(prim.normals[b]); norm.add(prim.normals[b + 1]); norm.add(prim.normals[b + 2])
+        } else {
+          norm.add(0f); norm.add(1f); norm.add(0f)
+        }
         if (prim.uvs != null && oldV * 2 + 1 < prim.uvs.size) {
           uv.add(prim.uvs[oldV * 2]); uv.add(prim.uvs[oldV * 2 + 1])
         } else {
@@ -427,10 +450,16 @@ object MeshEditor {
     var bestFace: Int? = null
     var bestT = Float.MAX_VALUE
 
+    val vCount = prim.vertexCount
+    if (vCount <= 0) return null
     for (f in 0 until prim.triangleCount) {
-      val v0 = readVec3(prim.positions, prim.indices[f * 3])
-      val v1 = readVec3(prim.positions, prim.indices[f * 3 + 1])
-      val v2 = readVec3(prim.positions, prim.indices[f * 3 + 2])
+      val i0 = prim.indices[f * 3]
+      val i1 = prim.indices[f * 3 + 1]
+      val i2 = prim.indices[f * 3 + 2]
+      if (i0 !in 0 until vCount || i1 !in 0 until vCount || i2 !in 0 until vCount) continue
+      val v0 = readVec3(prim.positions, i0)
+      val v1 = readVec3(prim.positions, i1)
+      val v2 = readVec3(prim.positions, i2)
       val e1 = v1 - v0
       val e2 = v2 - v0
       val h = localDir.cross(e2)
@@ -558,14 +587,28 @@ object MeshEditor {
     return id
   }
 
+  private fun normalizedArrayCopy(src: FloatArray, expectedLen: Int): FloatArray {
+    if (src.size >= expectedLen) return src.copyOf(expectedLen)
+    val out = FloatArray(expectedLen)
+    src.copyInto(out, 0, 0, src.size)
+    var i = (src.size / 3) * 3 + 1
+    while (i < expectedLen) {
+      out[i] = 1f
+      i += 3
+    }
+    return out
+  }
+
   private fun readVec3(arr: FloatArray, vi: Int): Vec3 {
     val b = vi * 3
-    return Vec3(arr[b], arr[b + 1], arr[b + 2])
+    if (vi < 0 || b + 2 >= arr.size) return Vec3.ZERO
+    val x = arr[b]; val y = arr[b + 1]; val z = arr[b + 2]
+    return if (x.isFinite() && y.isFinite() && z.isFinite()) Vec3(x, y, z) else Vec3.ZERO
   }
 
   private fun readUv(uv: List<Float>, vi: Int): Pair<Float, Float> {
     val b = vi * 2
-    return if (b + 1 < uv.size) uv[b] to uv[b + 1] else 0f to 0f
+    return if (vi >= 0 && b + 1 < uv.size) uv[b] to uv[b + 1] else 0f to 0f
   }
 
   private fun lerpUv(a: Pair<Float, Float>, b: Pair<Float, Float>, k: Float): Pair<Float, Float> =
@@ -575,10 +618,13 @@ object MeshEditor {
     val normals = FloatArray(positions.size)
     var i = 0
     while (i + 2 < indices.size) {
-      val i0 = indices[i] * 3
-      val i1 = indices[i + 1] * 3
-      val i2 = indices[i + 2] * 3
-      if (i0 + 2 < positions.size && i1 + 2 < positions.size && i2 + 2 < positions.size) {
+      val r0 = indices[i]
+      val r1 = indices[i + 1]
+      val r2 = indices[i + 2]
+      val i0 = r0 * 3
+      val i1 = r1 * 3
+      val i2 = r2 * 3
+      if (r0 >= 0 && r1 >= 0 && r2 >= 0 && i0 + 2 < positions.size && i1 + 2 < positions.size && i2 + 2 < positions.size) {
         val ax = positions[i1] - positions[i0]
         val ay = positions[i1 + 1] - positions[i0 + 1]
         val az = positions[i1 + 2] - positions[i0 + 2]

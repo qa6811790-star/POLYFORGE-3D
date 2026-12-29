@@ -469,15 +469,20 @@ class StudioViewModel : ViewModel() {
   fun selectAllSubElements() {
     val obj = _uiState.value.selectedObject ?: return
     val prim = obj.primitives.firstOrNull() ?: return
-    _uiState.update { s ->
-      when (s.selectionMode) {
-        SelectionMode.VERTEX -> s.copy(selectedVertices = (0 until prim.vertexCount).toSet())
-        SelectionMode.EDGE -> s.copy(selectedEdges = prim.uniqueEdges().toSet())
-        SelectionMode.FACE -> s.copy(selectedFaces = (0 until prim.triangleCount).toSet())
-        SelectionMode.OBJECT -> s.copy(
-          selectedObjectIds = s.sceneData.objects.filter { it.type == ObjectType.MESH }.map { it.id }.toSet()
-        )
+    try {
+      _uiState.update { s ->
+        when (s.selectionMode) {
+          SelectionMode.VERTEX -> s.copy(selectedVertices = (0 until prim.vertexCount).toSet())
+          SelectionMode.EDGE -> s.copy(selectedEdges = prim.uniqueEdges().toSet())
+          SelectionMode.FACE -> s.copy(selectedFaces = (0 until prim.triangleCount).toSet())
+          SelectionMode.OBJECT -> s.copy(
+            selectedObjectIds = s.sceneData.objects.filter { it.type == ObjectType.MESH }.map { it.id }.toSet()
+          )
+        }
       }
+    } catch (t: Throwable) {
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("StudioViewModel.selectAllSubElements", t)
+      showStatus("Unable to select all elements: ${t.message ?: "error"}")
     }
   }
 
@@ -883,7 +888,6 @@ class StudioViewModel : ViewModel() {
 
   fun addPrimitive(kind: PrimitiveKind) {
     val current = _uiState.value.sceneData
-    pushUndoSnapshot(current)
     val baseName = when (kind) {
       PrimitiveKind.CUBE -> "Cube"
       PrimitiveKind.SPHERE -> "Sphere"
@@ -892,52 +896,61 @@ class StudioViewModel : ViewModel() {
       PrimitiveKind.TORUS -> "Torus"
       PrimitiveKind.PLANE -> "Plane"
     }
-    val count = current.objects.count { it.name.startsWith(baseName) }
-    val name = if (count == 0) baseName else "$baseName.${count.toString().padStart(3, '0')}"
+    try {
+      val count = current.objects.count { it.name.startsWith(baseName) }
+      val name = if (count == 0) baseName else "$baseName.${count.toString().padStart(3, '0')}"
 
-    val palette = listOf(
-      floatArrayOf(0.76f, 0.78f, 0.82f, 1f),
-      floatArrayOf(0.32f, 0.62f, 0.92f, 1f),
-      floatArrayOf(0.92f, 0.50f, 0.25f, 1f),
-      floatArrayOf(0.30f, 0.76f, 0.54f, 1f),
-      floatArrayOf(0.84f, 0.42f, 0.48f, 1f),
-    )
-    val color = palette[current.objects.size % palette.size]
-    val mat = MaterialData(
-      id = "mat_${UUID.randomUUID().toString().take(8)}",
-      name = "$name Mat",
-      baseColor = color,
-      metallic = 0.14f,
-      roughness = 0.42f,
-    )
-    val yOffset = when (kind) {
-      PrimitiveKind.PLANE -> 0.01f
-      PrimitiveKind.TORUS -> 0.25f
-      else -> 0.6f
-    }
-    val xOffset = if (current.objects.count { it.type == ObjectType.MESH } > 0) {
-      ((current.objects.count { it.type == ObjectType.MESH } % 5) - 2) * 0.9f
-    } else 0f
-
-    val obj = SceneObject(
-      id = "obj_${UUID.randomUUID().toString().take(8)}",
-      name = name,
-      type = ObjectType.MESH,
-      transform = Transform(position = Vec3(xOffset, yOffset, 0f)),
-      primitives = listOf(PrimitiveGeometry.createPrimitive(kind, mat.id)),
-      primitiveKind = kind,
-      materialId = mat.id,
-    )
-    _uiState.update {
-      it.copy(
-        sceneData = current.copy(objects = current.objects + obj, materials = current.materials + (mat.id to mat)),
-        selectedObjectId = obj.id,
-        selectedObjectIds = setOf(obj.id),
-        activeMaterialId = mat.id,
-        showAddMeshSheet = false,
+      val palette = listOf(
+        floatArrayOf(0.76f, 0.78f, 0.82f, 1f),
+        floatArrayOf(0.32f, 0.62f, 0.92f, 1f),
+        floatArrayOf(0.92f, 0.50f, 0.25f, 1f),
+        floatArrayOf(0.30f, 0.76f, 0.54f, 1f),
+        floatArrayOf(0.84f, 0.42f, 0.48f, 1f),
       )
+      val color = palette[current.objects.size % palette.size].copyOf()
+      val mat = MaterialData(
+        id = "mat_${UUID.randomUUID().toString().take(8)}",
+        name = "$name Mat",
+        baseColor = color,
+        metallic = 0.14f,
+        roughness = 0.42f,
+      )
+      val prim = PrimitiveGeometry.createPrimitive(kind, mat.id)
+      if (prim.vertexCount <= 0 || prim.triangleCount <= 0 || !prim.bounds.isValid) {
+        throw IllegalStateException("Generated invalid geometry for $baseName")
+      }
+      val yOffset = when (kind) {
+        PrimitiveKind.PLANE -> 0.01f
+        PrimitiveKind.TORUS -> 0.25f
+        else -> 0.6f
+      }
+      val meshCount = current.objects.count { it.type == ObjectType.MESH }
+      val xOffset = if (meshCount > 0) ((meshCount % 5) - 2) * 0.9f else 0f
+
+      pushUndoSnapshot(current)
+      val obj = SceneObject(
+        id = "obj_${UUID.randomUUID().toString().take(8)}",
+        name = name,
+        type = ObjectType.MESH,
+        transform = Transform(position = Vec3(xOffset, yOffset, 0f)),
+        primitives = listOf(prim),
+        primitiveKind = kind,
+        materialId = mat.id,
+      )
+      _uiState.update {
+        it.copy(
+          sceneData = current.copy(objects = current.objects + obj, materials = current.materials + (mat.id to mat)),
+          selectedObjectId = obj.id,
+          selectedObjectIds = setOf(obj.id),
+          activeMaterialId = mat.id,
+          showAddMeshSheet = false,
+        )
+      }
+      showStatus("Added $name")
+    } catch (t: Throwable) {
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("StudioViewModel.addPrimitive($kind)", t)
+      _uiState.update { it.copy(showAddMeshSheet = false, errorDialogMessage = "Could not add $baseName: ${t.message ?: "unexpected error"}") }
     }
-    showStatus("Added $name")
   }
 
   fun duplicateObject(objectId: String? = _uiState.value.selectedObjectId) {

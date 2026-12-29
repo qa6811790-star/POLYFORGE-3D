@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import com.example.engine.diagnostics.CrashLogger
 import com.example.ui.StudioScreen
 import com.example.ui.components.PolyforgeSplashOverlay
 import com.example.ui.theme.AI3DStudioTheme
@@ -20,6 +21,7 @@ import com.example.ui.theme.AI3DStudioTheme
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    CrashLogger.install(applicationContext)
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),

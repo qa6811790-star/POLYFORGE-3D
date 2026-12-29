@@ -150,7 +150,9 @@ data class AABB(
   val max: Vec3 = Vec3(Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY),
 ) {
   val isValid: Boolean
-    get() = min.x <= max.x && min.y <= max.y && min.z <= max.z
+    get() = min.x.isFinite() && min.y.isFinite() && min.z.isFinite() &&
+      max.x.isFinite() && max.y.isFinite() && max.z.isFinite() &&
+      min.x <= max.x && min.y <= max.y && min.z <= max.z
 
   val center: Vec3
     get() = if (isValid) (min + max) * 0.5f else Vec3.ZERO
@@ -209,9 +211,11 @@ data class AABB(
         val x = positions[i]
         val y = positions[i + 1]
         val z = positions[i + 2]
-        if (x < minX) minX = x; if (x > maxX) maxX = x
-        if (y < minY) minY = y; if (y > maxY) maxY = y
-        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+        if (x.isFinite() && y.isFinite() && z.isFinite()) {
+          if (x < minX) minX = x; if (x > maxX) maxX = x
+          if (y < minY) minY = y; if (y > maxY) maxY = y
+          if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+        }
         i += 3
       }
       return AABB(Vec3(minX, minY, minZ), Vec3(maxX, maxY, maxZ))

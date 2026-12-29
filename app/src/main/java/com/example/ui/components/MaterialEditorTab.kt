@@ -139,7 +139,14 @@ fun MaterialEditorTab(
             modifier = Modifier
               .size(12.dp)
               .clip(CircleShape)
-              .background(Color(m.baseColor[0], m.baseColor[1], m.baseColor[2], 1f))
+              .background(
+                Color(
+                  red = m.baseColor.getOrElse(0) { 0.76f }.coerceIn(0f, 1f),
+                  green = m.baseColor.getOrElse(1) { 0.78f }.coerceIn(0f, 1f),
+                  blue = m.baseColor.getOrElse(2) { 0.82f }.coerceIn(0f, 1f),
+                  alpha = 1f,
+                )
+              )
               .border(1.dp, StudioBorderBright, CircleShape),
           )
           Text(
@@ -334,7 +341,12 @@ private fun MaterialPreviewSphere(
   sceneData: SceneData,
   modifier: Modifier = Modifier,
 ) {
-  val baseCol = Color(material.baseColor[0], material.baseColor[1], material.baseColor[2], material.opacity)
+  val baseCol = Color(
+    red = material.baseColor.getOrElse(0) { 0.76f }.coerceIn(0f, 1f),
+    green = material.baseColor.getOrElse(1) { 0.78f }.coerceIn(0f, 1f),
+    blue = material.baseColor.getOrElse(2) { 0.82f }.coerceIn(0f, 1f),
+    alpha = material.opacity.coerceIn(0f, 1f),
+  )
   val texBmp = material.baseColorTextureId?.let { sceneData.textures[it]?.bitmap }
 
   Box(

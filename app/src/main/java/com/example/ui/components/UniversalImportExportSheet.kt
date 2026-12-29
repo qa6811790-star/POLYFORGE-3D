@@ -377,8 +377,9 @@ private fun ImportTabContent(
                 modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
               )
             }
-            if (!importProgress?.detail.isNullOrBlank()) {
-              Text(importProgress!!.detail, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+            val progressDetail = importProgress?.detail
+            if (!progressDetail.isNullOrBlank()) {
+              Text(progressDetail, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
             }
             OutlinedButton(
               onClick = onCancelImport,

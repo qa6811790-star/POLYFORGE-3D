@@ -59,7 +59,8 @@ object ShaderLibrary {
     varying float vDepth;
     void main() {
       vec4 clip = uLightMvp * vec4(aPosition, 1.0);
-      vDepth = clip.z / clip.w * 0.5 + 0.5;
+      float safeW = abs(clip.w) > 0.0001 ? clip.w : (clip.w < 0.0 ? -0.0001 : 0.0001);
+      vDepth = clip.z / safeW * 0.5 + 0.5;
       gl_Position = clip;
     }
   """
@@ -94,10 +95,14 @@ object ShaderLibrary {
     varying vec3 vNormal;
     varying vec2 vTexCoord;
     varying vec4 vLightSpacePos;
+    vec3 safeNormalize(vec3 v, vec3 fallback) {
+      float l2 = dot(v, v);
+      return l2 > 1e-8 ? v * inversesqrt(l2) : fallback;
+    }
     void main() {
       vec4 world = uModel * vec4(aPosition, 1.0);
       vWorldPos = world.xyz;
-      vNormal = normalize(uNormalMatrix * aNormal);
+      vNormal = safeNormalize(uNormalMatrix * aNormal, vec3(0.0, 1.0, 0.0));
       vTexCoord = aTexCoord;
       vLightSpacePos = uLightSpaceMatrix * world;
       gl_Position = uMvp * vec4(aPosition, 1.0);
@@ -164,6 +169,11 @@ object ShaderLibrary {
 
     const float PI = 3.14159265359;
 
+    vec3 safeNormalize(vec3 v, vec3 fallback) {
+      float l2 = dot(v, v);
+      return l2 > 1e-8 ? v * inversesqrt(l2) : fallback;
+    }
+
     float unpackDepth(vec4 rgba) {
       const vec4 bitShift = vec4(1.0 / 16777216.0, 1.0 / 65536.0, 1.0 / 256.0, 1.0);
       return dot(rgba, bitShift);
@@ -203,10 +213,11 @@ object ShaderLibrary {
         ? mix(uSkyHorizon, uSkyZenith, smoothstep(0.0, 0.85, rDir.y))
         : mix(uSkyHorizon, uSkyGround, smoothstep(0.0, -0.75, rDir.y));
       // Add subtle directional softbox lobes for metallic reflections
-      float lobeDot = max(dot(normalize(rDir), normalize(vec3(0.55, 0.68, 0.48))), 0.0001);
+      vec3 nrDir = safeNormalize(rDir, vec3(0.0, 1.0, 0.0));
+      float lobeDot = max(dot(nrDir, normalize(vec3(0.55, 0.68, 0.48))), 0.0001);
       float lobe = pow(lobeDot, mix(36.0, 3.0, rough));
       env += vec3(1.0, 0.96, 0.90) * lobe * mix(1.1, 0.15, rough);
-      float fillDot = max(dot(normalize(rDir), normalize(vec3(-0.75, 0.35, -0.45))), 0.0001);
+      float fillDot = max(dot(nrDir, normalize(vec3(-0.75, 0.35, -0.45))), 0.0001);
       float fillLobe = pow(fillDot, mix(18.0, 2.0, rough));
       env += vec3(0.55, 0.72, 1.0) * fillLobe * mix(0.45, 0.08, rough);
       return env * (0.55 + 0.45 * up) * uHdriStrength;
@@ -245,14 +256,14 @@ object ShaderLibrary {
         atten = (dRatio * dRatio) / (1.0 + dist * dist * 0.14);
       } else if (lType < 1.5) {
         // Directional / Sun light
-        L = normalize(-lDir);
+        L = safeNormalize(-lDir, vec3(0.0, 1.0, 0.0));
         atten = 1.0;
       } else if (lType < 2.5) {
         // Spot light
         vec3 toL = lPos - vWorldPos;
         float dist = length(toL);
         L = toL / max(dist, 0.0001);
-        float theta = dot(-L, normalize(lDir));
+        float theta = dot(-L, safeNormalize(lDir, vec3(0.0, -1.0, 0.0)));
         float cosInner = min(spotCosOuter + max(areaInfo.x, 0.08) * 0.28, 0.999);
         float spotFactor = clamp((theta - spotCosOuter) / max(cosInner - spotCosOuter, 0.001), 0.0, 1.0);
         float dNorm = clamp(dist / range, 0.0, 1.0);
@@ -264,7 +275,7 @@ object ShaderLibrary {
         vec3 toL = lPos - vWorldPos;
         float dist = length(toL);
         L = toL / max(dist, 0.0001);
-        float facing = max(dot(-L, normalize(lDir)), 0.15);
+        float facing = max(dot(-L, safeNormalize(lDir, vec3(0.0, -1.0, 0.0))), 0.15);
         float areaSize = max(areaInfo.x * areaInfo.y, 0.5);
         atten = facing * clamp(areaSize * 0.25, 0.5, 2.2) / (1.0 + dist * dist * 0.12);
         rough = clamp(rough + clamp(sqrt(areaSize) * 0.08, 0.0, 0.35), 0.06, 1.0);
@@ -274,7 +285,7 @@ object ShaderLibrary {
       float NdotV = max(dot(N, V), 0.001);
       if (NdotL <= 0.0 || atten <= 0.0001) return vec3(0.0);
 
-      vec3 H = normalize(L + V);
+      vec3 H = safeNormalize(L + V, N);
       float NdotH = max(dot(N, H), 0.0);
       float HdotV = clamp(dot(H, V), 0.0, 1.0);
 
@@ -321,16 +332,16 @@ object ShaderLibrary {
         return;
       }
 
-      vec3 N = normalize(gl_FrontFacing ? vNormal : -vNormal);
+      vec3 N = safeNormalize(gl_FrontFacing ? vNormal : -vNormal, vec3(0.0, 1.0, 0.0));
       if (uHasNormalMap > 0.5 && uSolidMode < 0.5) {
         vec3 nTex = texture2D(uNormalMap, vTexCoord).xyz * 2.0 - 1.0;
         nTex.xy *= uNormalScale;
         vec3 upRef = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        vec3 T = normalize(cross(upRef, N));
-        vec3 B = normalize(cross(N, T));
-        N = normalize(T * nTex.x + B * nTex.y + N * nTex.z);
+        vec3 T = safeNormalize(cross(upRef, N), vec3(1.0, 0.0, 0.0));
+        vec3 B = safeNormalize(cross(N, T), vec3(0.0, 0.0, 1.0));
+        N = safeNormalize(T * nTex.x + B * nTex.y + N * nTex.z, N);
       }
-      vec3 V = normalize(uCameraPos - vWorldPos);
+      vec3 V = safeNormalize(uCameraPos - vWorldPos, vec3(0.0, 0.0, 1.0));
       vec3 R = reflect(-V, N);
 
       float rough = clamp(uSolidMode > 0.5 ? 0.52 : uRoughness, 0.06, 1.0);
@@ -421,7 +432,9 @@ object ShaderLibrary {
     attribute vec3 aNormal;
     varying vec3 vNormal;
     void main() {
-      vNormal = normalize(mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNormal);
+      vec3 nv = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNormal;
+      float l2 = dot(nv, nv);
+      vNormal = l2 > 1e-8 ? nv * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
       gl_Position = uMvp * vec4(aPosition, 1.0);
     }
   """
@@ -434,7 +447,9 @@ object ShaderLibrary {
     void main() {
       vec3 col = uColor.rgb;
       if (uUseLighting > 0.5) {
-        float l = 0.72 + 0.28 * abs(dot(normalize(vNormal), normalize(vec3(0.4, 0.8, 0.5))));
+        float l2 = dot(vNormal, vNormal);
+        vec3 nn = l2 > 1e-8 ? vNormal * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+        float l = 0.72 + 0.28 * abs(dot(nn, normalize(vec3(0.4, 0.8, 0.5))));
         col *= l;
       }
       gl_FragColor = vec4(col, uColor.a);

@@ -284,19 +284,27 @@ data class MeshPrimitive(
   val triangleCount: Int get() = indices.size / 3
   val isSkinned: Boolean get() = jointIndices != null && jointWeights != null
 
-  fun uniqueEdges(): List<EdgeKey> {
-    val set = LinkedHashSet<EdgeKey>(indices.size)
+  fun uniqueEdges(maxEdges: Int = MAX_UNIQUE_EDGES): List<EdgeKey> {
+    val vCount = vertexCount
+    if (vCount <= 0 || indices.size < 3) return emptyList()
+    val set = LinkedHashSet<EdgeKey>(minOf(indices.size, maxEdges))
     var i = 0
-    while (i + 2 < indices.size) {
+    while (i + 2 < indices.size && set.size < maxEdges) {
       val a = indices[i]
       val b = indices[i + 1]
       val c = indices[i + 2]
-      set.add(EdgeKey.of(a, b))
-      set.add(EdgeKey.of(b, c))
-      set.add(EdgeKey.of(c, a))
+      if (a in 0 until vCount && b in 0 until vCount && c in 0 until vCount) {
+        if (a != b) set.add(EdgeKey.of(a, b))
+        if (b != c && set.size < maxEdges) set.add(EdgeKey.of(b, c))
+        if (c != a && set.size < maxEdges) set.add(EdgeKey.of(c, a))
+      }
       i += 3
     }
     return set.toList()
+  }
+
+  companion object {
+    const val MAX_UNIQUE_EDGES = 60_000
   }
 
   override fun equals(other: Any?): Boolean {

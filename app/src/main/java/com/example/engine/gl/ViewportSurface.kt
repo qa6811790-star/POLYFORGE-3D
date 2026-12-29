@@ -141,6 +141,20 @@ class StudioTextureView(
 
   @SuppressLint("ClickableViewAccessibility")
   override fun onTouchEvent(event: MotionEvent): Boolean {
+    return try {
+      handleTouchEventInternal(event)
+    } catch (t: Throwable) {
+      Log.e("StudioTextureView", "Touch handling error", t)
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("StudioTextureView.onTouchEvent", t)
+      mode = InteractionMode.NONE
+      draggingAxis = GizmoAxis.NONE
+      dragObjectId = null
+      dragInitialTransform = null
+      false
+    }
+  }
+
+  private fun handleTouchEventInternal(event: MotionEvent): Boolean {
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
         downX = event.x; downY = event.y
@@ -452,7 +466,10 @@ class StudioTextureView(
         lock.notifyAll()
       }
       try {
-        join(200L)
+        join(1500L)
+        if (isAlive) {
+          Log.w("StudioTextureView", "GL render thread did not exit within 1500ms")
+        }
       } catch (_: InterruptedException) {
         interrupt()
       }
@@ -493,7 +510,14 @@ class StudioTextureView(
           }
 
           renderer.onDrawFrame(gl)
-          egl?.eglSwapBuffers(eglDisplay, eglSurface)
+          val swapped = egl?.eglSwapBuffers(eglDisplay, eglSurface) ?: false
+          if (!swapped) {
+            val err = egl?.eglGetError() ?: 0
+            if (err == 0x300E /* EGL_CONTEXT_LOST */ || err == 0x300D /* EGL_BAD_SURFACE */) {
+              Log.w("StudioTextureView", "EGL surface/context lost (0x${Integer.toHexString(err)}), stopping render loop")
+              break
+            }
+          }
 
           val elapsed = System.nanoTime() - frameStart
           val remainingMs = (targetFrameNs - elapsed) / 1_000_000L
@@ -551,12 +575,22 @@ class StudioTextureView(
         eglContext = ctx
 
         val surf = e.eglCreateWindowSurface(display, config, surfaceTexture, null)
-        if (surf == null || surf == EGL10.EGL_NO_SURFACE) return false
+        if (surf == null || surf == EGL10.EGL_NO_SURFACE) {
+          releaseEgl()
+          return false
+        }
         eglSurface = surf
 
-        e.eglMakeCurrent(display, surf, surf, ctx)
+        val madeCurrent = e.eglMakeCurrent(display, surf, surf, ctx)
+        if (!madeCurrent) {
+          releaseEgl()
+          false
+        } else {
+          true
+        }
       } catch (t: Throwable) {
         Log.e("StudioTextureView", "EGL setup exception", t)
+        releaseEgl()
         false
       }
     }

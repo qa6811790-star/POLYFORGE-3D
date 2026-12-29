@@ -63,6 +63,13 @@ class GizmoRenderer {
     buildGeometry()
   }
 
+  fun release() {
+    if (program != 0) {
+      GLES20.glDeleteProgram(program)
+      program = 0
+    }
+  }
+
   private fun buildGeometry() {
     // Cylinder shaft along +Y from 0.10 to 0.84
     val (sV, sN) = buildCylinderTris(0.022f, 0.10f, 0.84f, 12)

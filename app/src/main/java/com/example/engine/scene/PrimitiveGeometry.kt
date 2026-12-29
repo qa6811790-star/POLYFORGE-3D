@@ -18,8 +18,18 @@ object PrimitiveGeometry {
     }
   }
 
+  private const val MAX_SEGMENTS = 128
+  private const val MIN_DIM = 0.001f
+  private const val MAX_DIM = 10_000f
+
+  private fun safeDim(value: Float, fallback: Float): Float =
+    if (value.isFinite() && value > 0f) value.coerceIn(MIN_DIM, MAX_DIM) else fallback
+
+  private fun safeSegs(value: Int, minVal: Int, maxVal: Int = MAX_SEGMENTS): Int =
+    value.coerceIn(minVal, maxVal)
+
   fun createCube(size: Float = 1f, materialId: String? = null): MeshPrimitive {
-    val h = size * 0.5f
+    val h = safeDim(size, 1f) * 0.5f
     val positions = floatArrayOf(
       // Front (+Z)
       -h, -h,  h,   h, -h,  h,   h,  h,  h,  -h,  h,  h,
@@ -67,31 +77,34 @@ object PrimitiveGeometry {
   }
 
   fun createSphere(radius: Float, rings: Int, sectors: Int, materialId: String? = null): MeshPrimitive {
-    val posList = ArrayList<Float>((rings + 1) * (sectors + 1) * 3)
-    val normList = ArrayList<Float>((rings + 1) * (sectors + 1) * 3)
-    val uvList = ArrayList<Float>((rings + 1) * (sectors + 1) * 2)
-    val idxList = ArrayList<Int>(rings * sectors * 6)
+    val safeRadius = safeDim(radius, 0.6f)
+    val safeRings = safeSegs(rings, 2)
+    val safeSectors = safeSegs(sectors, 3)
+    val posList = ArrayList<Float>((safeRings + 1) * (safeSectors + 1) * 3)
+    val normList = ArrayList<Float>((safeRings + 1) * (safeSectors + 1) * 3)
+    val uvList = ArrayList<Float>((safeRings + 1) * (safeSectors + 1) * 2)
+    val idxList = ArrayList<Int>(safeRings * safeSectors * 6)
 
-    for (r in 0..rings) {
-      val v = r.toFloat() / rings
+    for (r in 0..safeRings) {
+      val v = r.toFloat() / safeRings
       val phi = v * PI.toFloat()
       val sinPhi = sin(phi)
       val cosPhi = cos(phi)
-      for (s in 0..sectors) {
-        val u = s.toFloat() / sectors
+      for (s in 0..safeSectors) {
+        val u = s.toFloat() / safeSectors
         val theta = u * 2f * PI.toFloat()
         val nx = cos(theta) * sinPhi
         val ny = cosPhi
         val nz = sin(theta) * sinPhi
-        posList.add(nx * radius); posList.add(ny * radius); posList.add(nz * radius)
+        posList.add(nx * safeRadius); posList.add(ny * safeRadius); posList.add(nz * safeRadius)
         normList.add(nx); normList.add(ny); normList.add(nz)
         uvList.add(u); uvList.add(v)
       }
     }
 
-    val stride = sectors + 1
-    for (r in 0 until rings) {
-      for (s in 0 until sectors) {
+    val stride = safeSectors + 1
+    for (r in 0 until safeRings) {
+      for (s in 0 until safeSectors) {
         val a = r * stride + s
         val b = a + stride
         val c = b + 1
@@ -111,27 +124,30 @@ object PrimitiveGeometry {
   }
 
   fun createCylinder(radius: Float, height: Float, segments: Int, materialId: String? = null): MeshPrimitive {
-    val half = height * 0.5f
+    val safeRadius = safeDim(radius, 0.5f)
+    val safeHeight = safeDim(height, 1.2f)
+    val safeSegments = safeSegs(segments, 3)
+    val half = safeHeight * 0.5f
     val posList = ArrayList<Float>()
     val normList = ArrayList<Float>()
     val uvList = ArrayList<Float>()
     val idxList = ArrayList<Int>()
 
     // Side vertices
-    for (i in 0..segments) {
-      val u = i.toFloat() / segments
+    for (i in 0..safeSegments) {
+      val u = i.toFloat() / safeSegments
       val ang = u * 2f * PI.toFloat()
       val x = cos(ang)
       val z = sin(ang)
-      posList.add(x * radius); posList.add(-half); posList.add(z * radius)
+      posList.add(x * safeRadius); posList.add(-half); posList.add(z * safeRadius)
       normList.add(x); normList.add(0f); normList.add(z)
       uvList.add(u); uvList.add(1f)
 
-      posList.add(x * radius); posList.add(half); posList.add(z * radius)
+      posList.add(x * safeRadius); posList.add(half); posList.add(z * safeRadius)
       normList.add(x); normList.add(0f); normList.add(z)
       uvList.add(u); uvList.add(0f)
     }
-    for (i in 0 until segments) {
+    for (i in 0 until safeSegments) {
       val a = i * 2
       val b = a + 1
       val c = a + 2
@@ -146,14 +162,14 @@ object PrimitiveGeometry {
     normList.add(0f); normList.add(1f); normList.add(0f)
     uvList.add(0.5f); uvList.add(0.5f)
     val topStart = posList.size / 3
-    for (i in 0..segments) {
-      val ang = (i.toFloat() / segments) * 2f * PI.toFloat()
+    for (i in 0..safeSegments) {
+      val ang = (i.toFloat() / safeSegments) * 2f * PI.toFloat()
       val x = cos(ang); val z = sin(ang)
-      posList.add(x * radius); posList.add(half); posList.add(z * radius)
+      posList.add(x * safeRadius); posList.add(half); posList.add(z * safeRadius)
       normList.add(0f); normList.add(1f); normList.add(0f)
       uvList.add(0.5f + x * 0.5f); uvList.add(0.5f + z * 0.5f)
     }
-    for (i in 0 until segments) {
+    for (i in 0 until safeSegments) {
       idxList.add(topCenter); idxList.add(topStart + i + 1); idxList.add(topStart + i)
     }
 
@@ -163,14 +179,14 @@ object PrimitiveGeometry {
     normList.add(0f); normList.add(-1f); normList.add(0f)
     uvList.add(0.5f); uvList.add(0.5f)
     val botStart = posList.size / 3
-    for (i in 0..segments) {
-      val ang = (i.toFloat() / segments) * 2f * PI.toFloat()
+    for (i in 0..safeSegments) {
+      val ang = (i.toFloat() / safeSegments) * 2f * PI.toFloat()
       val x = cos(ang); val z = sin(ang)
-      posList.add(x * radius); posList.add(-half); posList.add(z * radius)
+      posList.add(x * safeRadius); posList.add(-half); posList.add(z * safeRadius)
       normList.add(0f); normList.add(-1f); normList.add(0f)
       uvList.add(0.5f + x * 0.5f); uvList.add(0.5f + z * 0.5f)
     }
-    for (i in 0 until segments) {
+    for (i in 0 until safeSegments) {
       idxList.add(botCenter); idxList.add(botStart + i); idxList.add(botStart + i + 1)
     }
 
@@ -184,20 +200,30 @@ object PrimitiveGeometry {
   }
 
   fun createCone(radius: Float, height: Float, segments: Int, materialId: String? = null): MeshPrimitive {
-    val half = height * 0.5f
+    val safeRadius = safeDim(radius, 0.55f)
+    val safeHeight = safeDim(height, 1.25f)
+    val safeSegments = safeSegs(segments, 3)
+    val half = safeHeight * 0.5f
     val posList = ArrayList<Float>()
     val normList = ArrayList<Float>()
     val uvList = ArrayList<Float>()
     val idxList = ArrayList<Int>()
-    val slope = radius / height
+    val slope = safeRadius / safeHeight
 
-    for (i in 0 until segments) {
-      val a0 = (i.toFloat() / segments) * 2f * PI.toFloat()
-      val a1 = ((i + 1).toFloat() / segments) * 2f * PI.toFloat()
+    for (i in 0 until safeSegments) {
+      val a0 = (i.toFloat() / safeSegments) * 2f * PI.toFloat()
+      val a1 = ((i + 1).toFloat() / safeSegments) * 2f * PI.toFloat()
       val mid = (a0 + a1) * 0.5f
       val nx = cos(mid); val nz = sin(mid)
       val nLen = kotlin.math.sqrt(nx * nx + slope * slope + nz * nz)
-      val ux = nx / nLen; val uy = slope / nLen; val uz = nz / nLen
+      val ux: Float
+      val uy: Float
+      val uz: Float
+      if (nLen.isFinite() && nLen > 1e-6f) {
+        ux = nx / nLen; uy = slope / nLen; uz = nz / nLen
+      } else {
+        ux = 0f; uy = 1f; uz = 0f
+      }
 
       val base = posList.size / 3
       // Apex
@@ -205,13 +231,13 @@ object PrimitiveGeometry {
       normList.add(ux); normList.add(uy); normList.add(uz)
       uvList.add(0.5f); uvList.add(0f)
       // Base 0
-      posList.add(cos(a0) * radius); posList.add(-half); posList.add(sin(a0) * radius)
+      posList.add(cos(a0) * safeRadius); posList.add(-half); posList.add(sin(a0) * safeRadius)
       normList.add(ux); normList.add(uy); normList.add(uz)
-      uvList.add(i.toFloat() / segments); uvList.add(1f)
+      uvList.add(i.toFloat() / safeSegments); uvList.add(1f)
       // Base 1
-      posList.add(cos(a1) * radius); posList.add(-half); posList.add(sin(a1) * radius)
+      posList.add(cos(a1) * safeRadius); posList.add(-half); posList.add(sin(a1) * safeRadius)
       normList.add(ux); normList.add(uy); normList.add(uz)
-      uvList.add((i + 1).toFloat() / segments); uvList.add(1f)
+      uvList.add((i + 1).toFloat() / safeSegments); uvList.add(1f)
 
       idxList.add(base); idxList.add(base + 2); idxList.add(base + 1)
     }
@@ -221,13 +247,13 @@ object PrimitiveGeometry {
     normList.add(0f); normList.add(-1f); normList.add(0f)
     uvList.add(0.5f); uvList.add(0.5f)
     val botStart = posList.size / 3
-    for (i in 0..segments) {
-      val ang = (i.toFloat() / segments) * 2f * PI.toFloat()
-      posList.add(cos(ang) * radius); posList.add(-half); posList.add(sin(ang) * radius)
+    for (i in 0..safeSegments) {
+      val ang = (i.toFloat() / safeSegments) * 2f * PI.toFloat()
+      posList.add(cos(ang) * safeRadius); posList.add(-half); posList.add(sin(ang) * safeRadius)
       normList.add(0f); normList.add(-1f); normList.add(0f)
       uvList.add(0.5f + cos(ang) * 0.5f); uvList.add(0.5f + sin(ang) * 0.5f)
     }
-    for (i in 0 until segments) {
+    for (i in 0 until safeSegments) {
       idxList.add(botCenter); idxList.add(botStart + i); idxList.add(botStart + i + 1)
     }
 
@@ -247,29 +273,33 @@ object PrimitiveGeometry {
     tubularSegs: Int,
     materialId: String? = null,
   ): MeshPrimitive {
+    val safeMajor = safeDim(majorRadius, 0.6f)
+    val safeMinor = safeDim(minorRadius, 0.22f)
+    val safeRadial = safeSegs(radialSegs, 3)
+    val safeTubular = safeSegs(tubularSegs, 3)
     val posList = ArrayList<Float>()
     val normList = ArrayList<Float>()
     val uvList = ArrayList<Float>()
     val idxList = ArrayList<Int>()
 
-    for (j in 0..radialSegs) {
-      val v = (j.toFloat() / radialSegs) * 2f * PI.toFloat()
+    for (j in 0..safeRadial) {
+      val v = (j.toFloat() / safeRadial) * 2f * PI.toFloat()
       val cosV = cos(v); val sinV = sin(v)
-      for (i in 0..tubularSegs) {
-        val u = (i.toFloat() / tubularSegs) * 2f * PI.toFloat()
+      for (i in 0..safeTubular) {
+        val u = (i.toFloat() / safeTubular) * 2f * PI.toFloat()
         val cosU = cos(u); val sinU = sin(u)
-        val x = (majorRadius + minorRadius * cosV) * cosU
-        val y = minorRadius * sinV
-        val z = (majorRadius + minorRadius * cosV) * sinU
+        val x = (safeMajor + safeMinor * cosV) * cosU
+        val y = safeMinor * sinV
+        val z = (safeMajor + safeMinor * cosV) * sinU
         posList.add(x); posList.add(y); posList.add(z)
         normList.add(cosV * cosU); normList.add(sinV); normList.add(cosV * sinU)
-        uvList.add(i.toFloat() / tubularSegs); uvList.add(j.toFloat() / radialSegs)
+        uvList.add(i.toFloat() / safeTubular); uvList.add(j.toFloat() / safeRadial)
       }
     }
 
-    val stride = tubularSegs + 1
-    for (j in 0 until radialSegs) {
-      for (i in 0 until tubularSegs) {
+    val stride = safeTubular + 1
+    for (j in 0 until safeRadial) {
+      for (i in 0 until safeTubular) {
         val a = j * stride + i
         val b = (j + 1) * stride + i
         val c = b + 1
@@ -289,8 +319,8 @@ object PrimitiveGeometry {
   }
 
   fun createPlane(width: Float, depth: Float, materialId: String? = null): MeshPrimitive {
-    val hw = width * 0.5f
-    val hd = depth * 0.5f
+    val hw = safeDim(width, 2.4f) * 0.5f
+    val hd = safeDim(depth, 2.4f) * 0.5f
     return MeshPrimitive(
       positions = floatArrayOf(
         -hw, 0f,  hd,

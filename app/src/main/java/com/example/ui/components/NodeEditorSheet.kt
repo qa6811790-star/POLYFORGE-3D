@@ -215,7 +215,7 @@ fun NodeEditorSheet(
         }
       }
 
-      if (pendingFrom != null) {
+      pendingFrom?.let { pending ->
         Box(
           modifier = Modifier
             .fillMaxWidth()
@@ -223,7 +223,7 @@ fun NodeEditorSheet(
             .clickable { pendingFrom = null }
             .padding(horizontal = 12.dp, vertical = 5.dp),
         ) {
-          Text("Tap an input socket (left dot) to connect '${pendingFrom!!.second}' • Tap here to cancel", style = MaterialTheme.typography.labelSmall, color = StudioOrange)
+          Text("Tap an input socket (left dot) to connect '${pending.second}' • Tap here to cancel", style = MaterialTheme.typography.labelSmall, color = StudioOrange)
         }
       }
 

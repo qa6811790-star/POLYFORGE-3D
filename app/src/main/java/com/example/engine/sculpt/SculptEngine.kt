@@ -54,8 +54,14 @@ object SculptEngine {
     }
 
     val pos = workingPrim.positions.copyOf()
-    val norm = workingPrim.normals.copyOf()
     val vCount = pos.size / 3
+    val norm = if (workingPrim.normals.size >= vCount * 3) {
+      workingPrim.normals.copyOf(vCount * 3)
+    } else {
+      FloatArray(vCount * 3).also { out ->
+        workingPrim.normals.copyInto(out, 0, 0, minOf(workingPrim.normals.size, out.size))
+      }
+    }
     val radius = settings.radius.coerceIn(0.08f, 4.0f)
     val radiusSq = radius * radius
     val dirSign = if (settings.invert) -1f else 1f
@@ -211,18 +217,21 @@ object SculptEngine {
       return newIdx
     }
 
+    val origVCount = prim.vertexCount
     var t = 0
     while (t + 2 < prim.indices.size) {
       val i0 = prim.indices[t]
       val i1 = prim.indices[t + 1]
       val i2 = prim.indices[t + 2]
-      val m01 = midpoint(i0, i1)
-      val m12 = midpoint(i1, i2)
-      val m20 = midpoint(i2, i0)
-      newIndices.add(i0); newIndices.add(m01); newIndices.add(m20)
-      newIndices.add(m01); newIndices.add(i1); newIndices.add(m12)
-      newIndices.add(m20); newIndices.add(m12); newIndices.add(i2)
-      newIndices.add(m01); newIndices.add(m12); newIndices.add(m20)
+      if (i0 in 0 until origVCount && i1 in 0 until origVCount && i2 in 0 until origVCount) {
+        val m01 = midpoint(i0, i1)
+        val m12 = midpoint(i1, i2)
+        val m20 = midpoint(i2, i0)
+        newIndices.add(i0); newIndices.add(m01); newIndices.add(m20)
+        newIndices.add(m01); newIndices.add(i1); newIndices.add(m12)
+        newIndices.add(m20); newIndices.add(m12); newIndices.add(i2)
+        newIndices.add(m01); newIndices.add(m12); newIndices.add(m20)
+      }
       t += 3
     }
 
@@ -258,11 +267,16 @@ object SculptEngine {
     val outIdx = ArrayList<Int>(prim.indices.size + 128)
     var splitCount = 0
 
+    val origVCount = prim.vertexCount
     var t = 0
     while (t + 2 < prim.indices.size) {
       val i0 = prim.indices[t]
       val i1 = prim.indices[t + 1]
       val i2 = prim.indices[t + 2]
+      if (i0 !in 0 until origVCount || i1 !in 0 until origVCount || i2 !in 0 until origVCount) {
+        t += 3
+        continue
+      }
       val p0 = Vec3(pos[i0 * 3], pos[i0 * 3 + 1], pos[i0 * 3 + 2])
       val p1 = Vec3(pos[i1 * 3], pos[i1 * 3 + 1], pos[i1 * 3 + 2])
       val p2 = Vec3(pos[i2 * 3], pos[i2 * 3 + 1], pos[i2 * 3 + 2])
@@ -314,7 +328,7 @@ object SculptEngine {
       val i0 = indices[t]
       val i1 = indices[t + 1]
       val i2 = indices[t + 2]
-      if (i0 < vertexCount && i1 < vertexCount && i2 < vertexCount) {
+      if (i0 in 0 until vertexCount && i1 in 0 until vertexCount && i2 in 0 until vertexCount) {
         val ax = positions[i0 * 3]; val ay = positions[i0 * 3 + 1]; val az = positions[i0 * 3 + 2]
         val bx = positions[i1 * 3]; val by = positions[i1 * 3 + 1]; val bz = positions[i1 * 3 + 2]
         val cx = positions[i2 * 3]; val cy = positions[i2 * 3 + 1]; val cz = positions[i2 * 3 + 2]
@@ -356,9 +370,12 @@ object SculptEngine {
     var nextCluster = 0
     for (i in 0 until vCount) {
       val b = i * 3
-      val qx = (pos[b] * 500f).roundToInt().toLong()
-      val qy = (pos[b + 1] * 500f).roundToInt().toLong()
-      val qz = (pos[b + 2] * 500f).roundToInt().toLong()
+      val px = if (pos[b].isFinite()) pos[b].coerceIn(-10_000f, 10_000f) else 0f
+      val py = if (pos[b + 1].isFinite()) pos[b + 1].coerceIn(-10_000f, 10_000f) else 0f
+      val pz = if (pos[b + 2].isFinite()) pos[b + 2].coerceIn(-10_000f, 10_000f) else 0f
+      val qx = (px * 500f).roundToInt().toLong()
+      val qy = (py * 500f).roundToInt().toLong()
+      val qz = (pz * 500f).roundToInt().toLong()
       val hash = (qx * 73856093L) xor (qy * 19349663L) xor (qz * 83492791L)
       ids[i] = buckets.getOrPut(hash) { nextCluster++ }
     }
@@ -370,7 +387,7 @@ object SculptEngine {
     var t = 0
     while (t + 2 < indices.size) {
       val a = indices[t]; val b = indices[t + 1]; val c = indices[t + 2]
-      if (a < vertexCount && b < vertexCount && c < vertexCount) {
+      if (a in 0 until vertexCount && b in 0 until vertexCount && c in 0 until vertexCount) {
         adj[a].add(b); adj[a].add(c)
         adj[b].add(a); adj[b].add(c)
         adj[c].add(a); adj[c].add(b)

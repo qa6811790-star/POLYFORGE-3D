@@ -234,7 +234,9 @@ object AiConnectClient {
     onDelta: (String) -> Unit,
   ): Result<String> = withContext(Dispatchers.IO) {
     val endpointRes = validateEndpointUrl(connection.endpointUrl, connection.provider)
-    if (endpointRes.isFailure) return@withContext Result.failure(endpointRes.exceptionOrNull()!!)
+    if (endpointRes.isFailure) {
+      return@withContext Result.failure(endpointRes.exceptionOrNull() ?: IllegalArgumentException("Invalid endpoint URL"))
+    }
     val base = endpointRes.getOrThrow()
     val apiKey = AiConnectVault.getApiKey(context, connection.id).trim()
     val customHeaders = AiConnectVault.getCustomHeaders(context, connection.id)

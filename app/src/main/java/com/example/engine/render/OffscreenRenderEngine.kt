@@ -278,10 +278,16 @@ object OffscreenRenderEngine {
   fun applyCameraDofIfEnabled(bitmap: Bitmap, focusDistance: Float, fStop: Float): Bitmap {
     val blurStrength = ((4.0f - fStop.coerceIn(1.2f, 16f)) / 2.8f).coerceIn(0f, 1f)
     if (blurStrength < 0.08f) return bitmap
+    if (bitmap.isRecycled) return bitmap
     val w = bitmap.width
     val h = bitmap.height
+    if (w <= 4 || h <= 4) return bitmap
     val radius = (blurStrength * (min(w, h) / 260f)).toInt().coerceIn(1, 5)
-    val src = IntArray(w * h)
+    val src = try {
+      IntArray(w * h)
+    } catch (_: OutOfMemoryError) {
+      return bitmap
+    }
     bitmap.getPixels(src, 0, w, 0, 0, w, h)
     val dst = src.copyOf()
     val cx = w * 0.5f
@@ -376,7 +382,9 @@ object OffscreenRenderEngine {
         } else {
           sampleBmp.getPixels(tmpPixels, 0, w, 0, 0, w, h)
           sampleBmp.recycle()
-          val ar = accumR!!; val ag = accumG!!; val ab = accumB!!
+          val ar = accumR ?: continue
+          val ag = accumG ?: continue
+          val ab = accumB ?: continue
           for (i in 0 until pixelCount) {
             val c = tmpPixels[i]
             ar[i] += ((c shr 16) and 0xFF).toFloat()

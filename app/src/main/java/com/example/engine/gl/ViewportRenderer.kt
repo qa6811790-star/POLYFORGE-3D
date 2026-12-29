@@ -209,6 +209,7 @@ class ViewportRenderer(
   // GPU caches
   private val meshCache = HashMap<String, GpuMesh>()
   private val textureCache = HashMap<String, CachedTex>()
+  private val edgeCache = HashMap<String, List<EdgeKey>>()
   private val defaultMaterial = MaterialData(id = "__default", name = "Default")
 
   // Reusable math arrays
@@ -255,8 +256,13 @@ class ViewportRenderer(
     GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTex, 0)
     maxTextureSize = maxTex[0].coerceAtLeast(1024)
 
+    if (shadowFallbackTex != 0) {
+      GLES20.glDeleteTextures(1, intArrayOf(shadowFallbackTex), 0)
+      shadowFallbackTex = 0
+    }
     meshCache.clear()
     textureCache.clear()
+    synchronized(edgeCache) { edgeCache.clear() }
     shadowFbo = 0
     shadowColorTex = 0
     shadowDepthRb = 0
@@ -346,9 +352,11 @@ class ViewportRenderer(
     gizmoRenderer.init()
     buildFloorGridAndAxes()
     buildHelpers()
+    checkGlError("onSurfaceCreated")
     programsReady = true
     } catch (t: Throwable) {
       android.util.Log.e("ViewportRenderer", "GL program initialization failed", t)
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("ViewportRenderer.onSurfaceCreated", t)
       programsReady = false
     }
   }
@@ -405,6 +413,7 @@ class ViewportRenderer(
       )
     } catch (t: Throwable) {
       android.util.Log.e("ViewportRenderer", "Frame render error", t)
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("ViewportRenderer.onDrawFrame", t)
     }
   }
 
@@ -528,7 +537,9 @@ class ViewportRenderer(
         val b2 = idx * 2
         lightPosArr[b3] = pos.x; lightPosArr[b3 + 1] = pos.y; lightPosArr[b3 + 2] = pos.z
         lightDirArr[b3] = dir.x; lightDirArr[b3 + 1] = dir.y; lightDirArr[b3 + 2] = dir.z
-        lightColArr[b3] = ls.colorRgb[0]; lightColArr[b3 + 1] = ls.colorRgb[1]; lightColArr[b3 + 2] = ls.colorRgb[2]
+        lightColArr[b3] = ls.colorRgb.getOrElse(0) { 1f }
+        lightColArr[b3 + 1] = ls.colorRgb.getOrElse(1) { 1f }
+        lightColArr[b3 + 2] = ls.colorRgb.getOrElse(2) { 1f }
         val typeCode = when (ls.type) {
           LightType.POINT -> 0f
           LightType.DIRECTIONAL -> 1f
@@ -550,7 +561,14 @@ class ViewportRenderer(
     }
 
     // Build draw lists with CPU skeletal skinning
-    data class DrawEntry(val world: FloatArray, val prim: MeshPrimitive, val isSel: Boolean, val overridePos: FloatArray?, val overrideNorm: FloatArray?)
+    data class DrawEntry(
+      val world: FloatArray,
+      val prim: MeshPrimitive,
+      val objMaterialId: String?,
+      val isSel: Boolean,
+      val overridePos: FloatArray?,
+      val overrideNorm: FloatArray?,
+    )
     val primarySel = selectedObjectId
     val allSelectedIds = if (selectedObjectIds.isNotEmpty()) selectedObjectIds else setOfNotNull(primarySel)
     val selectedSubtree = HashSet<String>()
@@ -576,8 +594,8 @@ class ViewportRenderer(
             skPos = it.first; skNorm = it.second
           }
         }
-        val entry = DrawEntry(world, prim, isSel, skPos, skNorm)
-        if (mat.alphaMode == AlphaMode.BLEND || mat.baseColor[3] < 0.99f) {
+        val entry = DrawEntry(world, prim, obj.materialId, isSel, skPos, skNorm)
+        if (mat.alphaMode == AlphaMode.BLEND || mat.opacity < 0.99f) {
           blendDrawList.add(entry)
         } else {
           opaqueDrawList.add(entry)
@@ -623,12 +641,14 @@ class ViewportRenderer(
         val pBuf = if (entry.overridePos != null) writePosStaging(entry.overridePos) else gpuMesh.posBuf
         pBuf.position(0)
         GLES20.glVertexAttribPointer(sPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
+        val drawCount = (gpuMesh.indexCount / 3) * 3
+        if (drawCount <= 0) continue
         if (gpuMesh.idxBufShort != null) {
           gpuMesh.idxBufShort.position(0)
-          GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
+          GLES20.glDrawElements(GLES20.GL_TRIANGLES, drawCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
         } else if (gpuMesh.idxBufInt != null && supportsUintIndices) {
           gpuMesh.idxBufInt.position(0)
-          GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_INT, gpuMesh.idxBufInt)
+          GLES20.glDrawElements(GLES20.GL_TRIANGLES, drawCount, GLES20.GL_UNSIGNED_INT, gpuMesh.idxBufInt)
         }
       }
       GLES20.glCullFace(GLES20.GL_BACK)
@@ -701,7 +721,7 @@ class ViewportRenderer(
 
       for (entry in entries) {
         val gpuMesh = getOrUploadMesh(entry.prim) ?: continue
-        val mat = currentScene.materials[entry.prim.materialId] ?: defaultMaterial
+        val mat = currentScene.materials[entry.prim.materialId ?: entry.objMaterialId] ?: defaultMaterial
 
         if (mat.doubleSided || currentSettings.shadingMode == ShadingMode.WIREFRAME || isBlend) {
           GLES20.glDisable(GLES20.GL_CULL_FACE)
@@ -715,10 +735,21 @@ class ViewportRenderer(
         GLES20.glUniformMatrix4fv(mMvpLoc, 1, false, mvpMat, 0)
         GLES20.glUniformMatrix4fv(mModelLoc, 1, false, entry.world, 0)
         GLES20.glUniformMatrix3fv(mNormalMatLoc, 1, false, normalMat, 0)
-        GLES20.glUniform4f(mBaseColorLoc, mat.baseColor[0], mat.baseColor[1], mat.baseColor[2], mat.baseColor[3])
+        GLES20.glUniform4f(
+          mBaseColorLoc,
+          mat.baseColor.getOrElse(0) { 0.76f },
+          mat.baseColor.getOrElse(1) { 0.78f },
+          mat.baseColor.getOrElse(2) { 0.82f },
+          mat.opacity,
+        )
         GLES20.glUniform1f(mMetallicLoc, mat.metallic)
         GLES20.glUniform1f(mRoughnessLoc, mat.roughness)
-        GLES20.glUniform3f(mEmissiveLoc, mat.emissive[0], mat.emissive[1], mat.emissive[2])
+        GLES20.glUniform3f(
+          mEmissiveLoc,
+          mat.emissive.getOrElse(0) { 0f },
+          mat.emissive.getOrElse(1) { 0f },
+          mat.emissive.getOrElse(2) { 0f },
+        )
         GLES20.glUniform1f(mUnlitLoc, if (mat.unlit) 1f else 0f)
         GLES20.glUniform1f(mAlphaCutoffLoc, if (mat.alphaMode == AlphaMode.MASK) mat.alphaCutoff else 0f)
         GLES20.glUniform1f(mSelectedLoc, if (includeOverlays && entry.isSel && selectionMode == SelectionMode.OBJECT) 1f else 0f)
@@ -757,12 +788,15 @@ class ViewportRenderer(
 
         if (currentSettings.shadingMode != ShadingMode.WIREFRAME) {
           GLES20.glUniform1f(mIsWireTintLoc, 0f)
-          if (gpuMesh.idxBufShort != null) {
-            gpuMesh.idxBufShort.position(0)
-            GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
-          } else if (gpuMesh.idxBufInt != null && supportsUintIndices) {
-            gpuMesh.idxBufInt.position(0)
-            GLES20.glDrawElements(GLES20.GL_TRIANGLES, gpuMesh.indexCount, GLES20.GL_UNSIGNED_INT, gpuMesh.idxBufInt)
+          val drawCount = (gpuMesh.indexCount / 3) * 3
+          if (drawCount > 0) {
+            if (gpuMesh.idxBufShort != null) {
+              gpuMesh.idxBufShort.position(0)
+              GLES20.glDrawElements(GLES20.GL_TRIANGLES, drawCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
+            } else if (gpuMesh.idxBufInt != null && supportsUintIndices) {
+              gpuMesh.idxBufInt.position(0)
+              GLES20.glDrawElements(GLES20.GL_TRIANGLES, drawCount, GLES20.GL_UNSIGNED_INT, gpuMesh.idxBufInt)
+            }
           }
         }
 
@@ -849,7 +883,13 @@ class ViewportRenderer(
     }
     GLES20.glDepthMask(false)
     GLES20.glDisable(GLES20.GL_CULL_FACE)
-    if (vfx.count <= 0) {
+    val safeCount = minOf(
+      vfx.count,
+      vfx.positions.size / 3,
+      vfx.colors.size / 4,
+      vfx.sizes.size,
+    )
+    if (safeCount <= 0) {
       GLES20.glDepthMask(true)
       GLES20.glDisable(GLES20.GL_BLEND)
       GLES20.glEnable(GLES20.GL_CULL_FACE)
@@ -864,7 +904,7 @@ class ViewportRenderer(
     GLES20.glVertexAttribPointer(pPosLoc, 3, GLES20.GL_FLOAT, false, 0, pb)
     GLES20.glVertexAttribPointer(pColLoc, 4, GLES20.GL_FLOAT, false, 0, cb)
     GLES20.glVertexAttribPointer(pSizeLoc, 1, GLES20.GL_FLOAT, false, 0, sb)
-    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vfx.count)
+    GLES20.glDrawArrays(GLES20.GL_POINTS, 0, safeCount)
     GLES20.glDisableVertexAttribArray(pPosLoc)
     GLES20.glDisableVertexAttribArray(pColLoc)
     GLES20.glDisableVertexAttribArray(pSizeLoc)
@@ -982,6 +1022,18 @@ class ViewportRenderer(
     if (texIds.isNotEmpty()) GLES20.glDeleteTextures(texIds.size, texIds, 0)
     textureCache.clear()
     meshCache.clear()
+    synchronized(edgeCache) { edgeCache.clear() }
+    val programs = intArrayOf(backdropProgram, shadowProgram, meshProgram, lineProgram, particleProgram)
+    for (p in programs) {
+      if (p != 0) GLES20.glDeleteProgram(p)
+    }
+    backdropProgram = 0
+    shadowProgram = 0
+    meshProgram = 0
+    lineProgram = 0
+    particleProgram = 0
+    gizmoRenderer.release()
+    programsReady = false
     posStagingBuf = null
     normStagingBuf = null
     colStagingBuf = null
@@ -1002,70 +1054,98 @@ class ViewportRenderer(
 
     when (selectionMode) {
       SelectionMode.VERTEX -> {
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-        GLES20.glUniform1f(lPointSizeLoc, 15f)
-        val count = prim.vertexCount
-        val cols = FloatArray(count * 4)
-        for (i in 0 until count) {
-          val sel = i in selectedVertices
-          cols[i * 4] = if (sel) 1.0f else 0.72f
-          cols[i * 4 + 1] = if (sel) 0.56f else 0.85f
-          cols[i * 4 + 2] = if (sel) 0.14f else 1.0f
-          cols[i * 4 + 3] = if (sel) 1.0f else 0.78f
+        val count = minOf(prim.vertexCount, prim.positions.size / 3)
+        if (count > 0) {
+          GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+          GLES20.glUniform1f(lPointSizeLoc, 15f)
+          val cols = FloatArray(count * 4)
+          for (i in 0 until count) {
+            val sel = i in selectedVertices
+            val c4 = i * 4
+            cols[c4] = if (sel) 1.0f else 0.72f
+            cols[c4 + 1] = if (sel) 0.56f else 0.85f
+            cols[c4 + 2] = if (sel) 0.14f else 1.0f
+            cols[c4 + 3] = if (sel) 1.0f else 0.78f
+          }
+          GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(prim.positions))
+          GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(cols))
+          GLES20.glDrawArrays(GLES20.GL_POINTS, 0, count)
+          GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         }
-        GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(prim.positions))
-        GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(cols))
-        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, count)
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
       }
 
       SelectionMode.EDGE -> {
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-        val edges = prim.uniqueEdges()
-        val pos = ArrayList<Float>(edges.size * 6)
-        val col = ArrayList<Float>(edges.size * 8)
-        for (e in edges) {
-          val sel = e in selectedEdges
-          val a = e.a * 3; val b = e.b * 3
-          if (e.a < 0 || e.b < 0 || a + 2 >= prim.positions.size || b + 2 >= prim.positions.size) continue
-          pos.add(prim.positions[a]); pos.add(prim.positions[a + 1]); pos.add(prim.positions[a + 2])
-          pos.add(prim.positions[b]); pos.add(prim.positions[b + 1]); pos.add(prim.positions[b + 2])
-          val r = if (sel) 1.0f else 0.55f
-          val g = if (sel) 0.56f else 0.72f
-          val bl = if (sel) 0.12f else 0.95f
-          val al = if (sel) 1.0f else 0.35f
-          col.addAll(listOf(r, g, bl, al, r, g, bl, al))
+        val edges = getCachedEdges(prim)
+        if (edges.isNotEmpty()) {
+          GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+          val posArr = FloatArray(edges.size * 6)
+          val colArr = FloatArray(edges.size * 8)
+          var pCur = 0
+          var cCur = 0
+          val positions = prim.positions
+          val selEdges = selectedEdges
+          for (e in edges) {
+            val a = e.a * 3
+            val b = e.b * 3
+            if (e.a < 0 || e.b < 0 || a + 2 >= positions.size || b + 2 >= positions.size) continue
+            val x0 = positions[a]; val y0 = positions[a + 1]; val z0 = positions[a + 2]
+            val x1 = positions[b]; val y1 = positions[b + 1]; val z1 = positions[b + 2]
+            if (!x0.isFinite() || !y0.isFinite() || !z0.isFinite() ||
+              !x1.isFinite() || !y1.isFinite() || !z1.isFinite()
+            ) continue
+            posArr[pCur++] = x0; posArr[pCur++] = y0; posArr[pCur++] = z0
+            posArr[pCur++] = x1; posArr[pCur++] = y1; posArr[pCur++] = z1
+            val sel = e in selEdges
+            val r = if (sel) 1.0f else 0.55f
+            val g = if (sel) 0.56f else 0.72f
+            val bl = if (sel) 0.12f else 0.95f
+            val al = if (sel) 1.0f else 0.35f
+            colArr[cCur++] = r; colArr[cCur++] = g; colArr[cCur++] = bl; colArr[cCur++] = al
+            colArr[cCur++] = r; colArr[cCur++] = g; colArr[cCur++] = bl; colArr[cCur++] = al
+          }
+          val vertCount = pCur / 3
+          if (vertCount > 0) {
+            GLES20.glLineWidth(4.5f)
+            GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStagingSlice(posArr, pCur))
+            GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStagingSlice(colArr, cCur))
+            GLES20.glDrawArrays(GLES20.GL_LINES, 0, vertCount)
+          }
+          GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         }
-        if (pos.isNotEmpty()) {
-          GLES20.glLineWidth(4.5f)
-          GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(pos.toFloatArray()))
-          GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(col.toFloatArray()))
-          GLES20.glDrawArrays(GLES20.GL_LINES, 0, pos.size / 3)
-        }
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
       }
 
       SelectionMode.FACE -> {
-        if (selectedFaces.isNotEmpty()) {
-          val pos = ArrayList<Float>(selectedFaces.size * 9)
-          val col = ArrayList<Float>(selectedFaces.size * 12)
-          for (f in selectedFaces) {
-            if (f < 0 || f * 3 + 2 >= prim.indices.size) continue
-            for (k in 0 until 3) {
-              val rawIdx = prim.indices[f * 3 + k]
-              val vi = rawIdx * 3
-              if (rawIdx >= 0 && vi + 2 < prim.positions.size) {
-                pos.add(prim.positions[vi]); pos.add(prim.positions[vi + 1]); pos.add(prim.positions[vi + 2])
-                col.addAll(listOf(1.0f, 0.52f, 0.16f, 0.45f))
-              }
+        val selFaces = selectedFaces
+        if (selFaces.isNotEmpty()) {
+          val maxVerts = selFaces.size * 3
+          val posArr = FloatArray(maxVerts * 3)
+          val colArr = FloatArray(maxVerts * 4)
+          var pCur = 0
+          var cCur = 0
+          val positions = prim.positions
+          val indices = prim.indices
+          for (f in selFaces) {
+            val base = f * 3
+            if (f < 0 || base + 2 >= indices.size) continue
+            val r0 = indices[base]; val r1 = indices[base + 1]; val r2 = indices[base + 2]
+            val v0 = r0 * 3; val v1 = r1 * 3; val v2 = r2 * 3
+            if (r0 < 0 || r1 < 0 || r2 < 0 ||
+              v0 + 2 >= positions.size || v1 + 2 >= positions.size || v2 + 2 >= positions.size
+            ) continue
+            posArr[pCur++] = positions[v0]; posArr[pCur++] = positions[v0 + 1]; posArr[pCur++] = positions[v0 + 2]
+            posArr[pCur++] = positions[v1]; posArr[pCur++] = positions[v1 + 1]; posArr[pCur++] = positions[v1 + 2]
+            posArr[pCur++] = positions[v2]; posArr[pCur++] = positions[v2 + 1]; posArr[pCur++] = positions[v2 + 2]
+            repeat(3) {
+              colArr[cCur++] = 1.0f; colArr[cCur++] = 0.52f; colArr[cCur++] = 0.16f; colArr[cCur++] = 0.45f
             }
           }
-          if (pos.isNotEmpty()) {
+          val vertCount = pCur / 3
+          if (vertCount > 0) {
             GLES20.glDisable(GLES20.GL_CULL_FACE)
             GLES20.glDepthFunc(GLES20.GL_LEQUAL)
-            GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(pos.toFloatArray()))
-            GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(col.toFloatArray()))
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, pos.size / 3)
+            GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStagingSlice(posArr, pCur))
+            GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStagingSlice(colArr, cCur))
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertCount)
             GLES20.glDepthFunc(GLES20.GL_LESS)
             GLES20.glEnable(GLES20.GL_CULL_FACE)
           }
@@ -1083,26 +1163,35 @@ class ViewportRenderer(
   private fun drawBonesOverlay(scene: SceneData, worldMatrices: MutableMap<String, FloatArray>, selectedIds: Set<String>) {
     val bones = scene.objects.filter { it.type == ObjectType.BONE && scene.isEffectivelyVisible(it.id) }
     if (bones.isEmpty()) return
-    val linePos = ArrayList<Float>()
-    val lineCol = ArrayList<Float>()
-    val ptPos = ArrayList<Float>()
-    val ptCol = ArrayList<Float>()
+    val linePos = FloatArray(bones.size * 6)
+    val lineCol = FloatArray(bones.size * 8)
+    val ptPos = FloatArray(bones.size * 3)
+    val ptCol = FloatArray(bones.size * 4)
+    var lp = 0
+    var lc = 0
+    var pp = 0
+    var pc = 0
 
     for (bone in bones) {
       val bPos = Mat4.decomposeTranslation(scene.worldMatrix(bone.id, worldMatrices))
       val isSel = bone.id in selectedIds
-      ptPos.add(bPos.x); ptPos.add(bPos.y); ptPos.add(bPos.z)
-      if (isSel) ptCol.addAll(listOf(1.0f, 0.56f, 0.14f, 1.0f))
-      else ptCol.addAll(listOf(0.32f, 0.84f, 0.96f, 0.95f))
+      ptPos[pp++] = bPos.x; ptPos[pp++] = bPos.y; ptPos[pp++] = bPos.z
+      if (isSel) {
+        ptCol[pc++] = 1.0f; ptCol[pc++] = 0.56f; ptCol[pc++] = 0.14f; ptCol[pc++] = 1.0f
+      } else {
+        ptCol[pc++] = 0.32f; ptCol[pc++] = 0.84f; ptCol[pc++] = 0.96f; ptCol[pc++] = 0.95f
+      }
 
       val parent = scene.findObject(bone.parentId)
       if (parent != null && parent.type == ObjectType.BONE) {
         val pPos = Mat4.decomposeTranslation(scene.worldMatrix(parent.id, worldMatrices))
-        linePos.addAll(listOf(pPos.x, pPos.y, pPos.z, bPos.x, bPos.y, bPos.z))
+        linePos[lp++] = pPos.x; linePos[lp++] = pPos.y; linePos[lp++] = pPos.z
+        linePos[lp++] = bPos.x; linePos[lp++] = bPos.y; linePos[lp++] = bPos.z
         val r = if (isSel) 1.0f else 0.25f
         val g = if (isSel) 0.65f else 0.85f
         val b = if (isSel) 0.20f else 0.96f
-        lineCol.addAll(listOf(r, g, b, 0.9f, r, g, b, 0.9f))
+        lineCol[lc++] = r; lineCol[lc++] = g; lineCol[lc++] = b; lineCol[lc++] = 0.9f
+        lineCol[lc++] = r; lineCol[lc++] = g; lineCol[lc++] = b; lineCol[lc++] = 0.9f
       }
     }
 
@@ -1112,17 +1201,17 @@ class ViewportRenderer(
     GLES20.glEnableVertexAttribArray(lPosLoc)
     GLES20.glEnableVertexAttribArray(lColorLoc)
 
-    if (linePos.isNotEmpty()) {
+    if (lp > 0) {
       GLES20.glLineWidth(3.5f)
-      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(linePos.toFloatArray()))
-      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(lineCol.toFloatArray()))
-      GLES20.glDrawArrays(GLES20.GL_LINES, 0, linePos.size / 3)
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStagingSlice(linePos, lp))
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStagingSlice(lineCol, lc))
+      GLES20.glDrawArrays(GLES20.GL_LINES, 0, lp / 3)
     }
-    if (ptPos.isNotEmpty()) {
+    if (pp > 0) {
       GLES20.glUniform1f(lPointSizeLoc, 14f)
-      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(ptPos.toFloatArray()))
-      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(ptCol.toFloatArray()))
-      GLES20.glDrawArrays(GLES20.GL_POINTS, 0, ptPos.size / 3)
+      GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStagingSlice(ptPos, pp))
+      GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStagingSlice(ptCol, pc))
+      GLES20.glDrawArrays(GLES20.GL_POINTS, 0, pp / 3)
     }
 
     GLES20.glDisableVertexAttribArray(lPosLoc)
@@ -1239,22 +1328,38 @@ class ViewportRenderer(
 
   private fun getOrUploadMesh(prim: MeshPrimitive): GpuMesh? {
     meshCache[prim.id]?.let { return it }
-    if (prim.positions.isEmpty() || prim.indices.isEmpty() || prim.vertexCount <= 0) return null
-    val expectedNorm = prim.vertexCount * 3
-    val normArr = if (prim.normals.size >= expectedNorm) prim.normals else FloatArray(expectedNorm)
-    val uvArr = if (prim.uvs != null && prim.uvs.size >= prim.vertexCount * 2) prim.uvs else FloatArray(prim.vertexCount * 2)
+    val vCount = prim.vertexCount
+    val triCount = prim.indices.size / 3
+    if (prim.positions.isEmpty() || triCount <= 0 || vCount <= 0) return null
+    val expectedPos = vCount * 3
+    val posArr = sanitizeFloatArray(prim.positions, expectedPos, 0f)
+    val normArr = if (prim.normals.size >= expectedPos) {
+      sanitizeFloatArray(prim.normals, expectedPos, 0f)
+    } else {
+      FloatArray(expectedPos).also { arr ->
+        var i = 1
+        while (i < arr.size) { arr[i] = 1f; i += 3 }
+      }
+    }
+    val expectedUv = vCount * 2
+    val uvArr = if (prim.uvs != null && prim.uvs.size >= expectedUv) {
+      sanitizeFloatArray(prim.uvs, expectedUv, 0f)
+    } else {
+      FloatArray(expectedUv)
+    }
 
-    val safeIndices = IntArray(prim.indices.size)
-    val maxValidVert = prim.vertexCount - 1
+    val safeIndexLen = triCount * 3
+    val safeIndices = IntArray(safeIndexLen)
+    val maxValidVert = vCount - 1
     var maxIndex = 0
-    for (i in prim.indices.indices) {
+    for (i in 0 until safeIndexLen) {
       val v = prim.indices[i].coerceIn(0, maxValidVert)
       safeIndices[i] = v
       if (v > maxIndex) maxIndex = v
     }
 
     return try {
-      val posBuf = floatBuffer(prim.positions)
+      val posBuf = floatBuffer(posArr)
       val normBuf = floatBuffer(normArr)
       val uvBuf = floatBuffer(uvArr)
 
@@ -1266,24 +1371,32 @@ class ViewportRenderer(
       }
 
       val maxWireTris = 4500
-      val wireLines = ArrayList<Float>()
-      val triCount = safeIndices.size / 3
       val step = if (triCount > maxWireTris) (triCount / maxWireTris) else 1
+      val sampledTris = (triCount + step - 1) / step
+      val wireArr = FloatArray(sampledTris * 18)
+      var wCur = 0
       var t = 0
-      while (t < triCount) {
+      while (t < triCount && wCur + 17 < wireArr.size) {
         val i0 = safeIndices[t * 3] * 3
         val i1 = safeIndices[t * 3 + 1] * 3
         val i2 = safeIndices[t * 3 + 2] * 3
-        if (i0 + 2 < prim.positions.size && i1 + 2 < prim.positions.size && i2 + 2 < prim.positions.size) {
-          val x0 = prim.positions[i0]; val y0 = prim.positions[i0 + 1]; val z0 = prim.positions[i0 + 2]
-          val x1 = prim.positions[i1]; val y1 = prim.positions[i1 + 1]; val z1 = prim.positions[i1 + 2]
-          val x2 = prim.positions[i2]; val y2 = prim.positions[i2 + 1]; val z2 = prim.positions[i2 + 2]
-          wireLines.add(x0); wireLines.add(y0); wireLines.add(z0); wireLines.add(x1); wireLines.add(y1); wireLines.add(z1)
-          wireLines.add(x1); wireLines.add(y1); wireLines.add(z1); wireLines.add(x2); wireLines.add(y2); wireLines.add(z2)
-          wireLines.add(x2); wireLines.add(y2); wireLines.add(z2); wireLines.add(x0); wireLines.add(y0); wireLines.add(z0)
+        if (i0 + 2 < posArr.size && i1 + 2 < posArr.size && i2 + 2 < posArr.size) {
+          val x0 = posArr[i0]; val y0 = posArr[i0 + 1]; val z0 = posArr[i0 + 2]
+          val x1 = posArr[i1]; val y1 = posArr[i1 + 1]; val z1 = posArr[i1 + 2]
+          val x2 = posArr[i2]; val y2 = posArr[i2 + 1]; val z2 = posArr[i2 + 2]
+          wireArr[wCur++] = x0; wireArr[wCur++] = y0; wireArr[wCur++] = z0
+          wireArr[wCur++] = x1; wireArr[wCur++] = y1; wireArr[wCur++] = z1
+          wireArr[wCur++] = x1; wireArr[wCur++] = y1; wireArr[wCur++] = z1
+          wireArr[wCur++] = x2; wireArr[wCur++] = y2; wireArr[wCur++] = z2
+          wireArr[wCur++] = x2; wireArr[wCur++] = y2; wireArr[wCur++] = z2
+          wireArr[wCur++] = x0; wireArr[wCur++] = y0; wireArr[wCur++] = z0
         }
         t += step
       }
+
+      val wireBuf = ByteBuffer.allocateDirect(maxOf(wCur, 1) * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+      if (wCur > 0) wireBuf.put(wireArr, 0, wCur)
+      wireBuf.position(0)
 
       val mesh = GpuMesh(
         posBuf = posBuf,
@@ -1292,14 +1405,18 @@ class ViewportRenderer(
         idxBufShort = shortBuf,
         idxBufInt = intBuf,
         indexCount = safeIndices.size,
-        wireBuf = floatBuffer(wireLines.toFloatArray()),
-        wireVertCount = wireLines.size / 3,
+        wireBuf = wireBuf,
+        wireVertCount = wCur / 3,
       )
       meshCache[prim.id] = mesh
       mesh
-    } catch (_: OutOfMemoryError) {
+    } catch (oom: OutOfMemoryError) {
+      android.util.Log.e("ViewportRenderer", "OOM uploading mesh ${prim.id} (${vCount}v/${triCount}t)", oom)
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("ViewportRenderer.getOrUploadMesh.OOM", oom)
       null
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+      android.util.Log.e("ViewportRenderer", "Failed uploading mesh ${prim.id}", e)
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("ViewportRenderer.getOrUploadMesh", e)
       null
     }
   }
@@ -1336,9 +1453,12 @@ class ViewportRenderer(
       }
       textureCache[id] = CachedTex(glId, version)
       glId
-    } catch (_: OutOfMemoryError) {
+    } catch (oom: OutOfMemoryError) {
+      android.util.Log.e("ViewportRenderer", "OOM uploading texture $id", oom)
+      com.example.engine.diagnostics.CrashLogger.recordNonFatal("ViewportRenderer.getOrUploadTexture.OOM", oom)
       null
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+      android.util.Log.e("ViewportRenderer", "Failed uploading texture $id", e)
       null
     }
   }
@@ -1349,11 +1469,54 @@ class ViewportRenderer(
     if (meshCache.size > activePrimIds.size + 12) {
       meshCache.keys.retainAll(activePrimIds)
     }
+    synchronized(edgeCache) {
+      if (edgeCache.size > activePrimIds.size + 12) {
+        edgeCache.keys.retainAll(activePrimIds)
+      }
+    }
     val activeTexIds = scene.textures.keys
     val staleTex = textureCache.keys.filter { it !in activeTexIds }
     if (staleTex.isNotEmpty()) {
       val ids = staleTex.mapNotNull { textureCache.remove(it)?.glId }.toIntArray()
       if (ids.isNotEmpty()) GLES20.glDeleteTextures(ids.size, ids, 0)
+    }
+  }
+
+  private fun getCachedEdges(prim: MeshPrimitive): List<EdgeKey> {
+    synchronized(edgeCache) {
+      edgeCache[prim.id]?.let { return it }
+    }
+    val computed = prim.uniqueEdges()
+    synchronized(edgeCache) {
+      if (edgeCache.size > 64) edgeCache.clear()
+      edgeCache[prim.id] = computed
+    }
+    return computed
+  }
+
+  private fun sanitizeFloatArray(src: FloatArray, count: Int, fallback: Float): FloatArray {
+    var hasBad = src.size != count
+    if (!hasBad) {
+      for (i in 0 until count) {
+        if (!src[i].isFinite()) { hasBad = true; break }
+      }
+    }
+    if (!hasBad) return src
+    val out = FloatArray(count)
+    val copyLen = minOf(src.size, count)
+    for (i in 0 until copyLen) {
+      val v = src[i]
+      out[i] = if (v.isFinite()) v else fallback
+    }
+    return out
+  }
+
+  private fun checkGlError(tag: String) {
+    var err = GLES20.glGetError()
+    var guard = 0
+    while (err != GLES20.GL_NO_ERROR && guard++ < 8) {
+      android.util.Log.w("ViewportRenderer", "GL error at $tag: 0x${Integer.toHexString(err)}")
+      err = GLES20.glGetError()
     }
   }
 
@@ -1372,17 +1535,20 @@ class ViewportRenderer(
   fun screenToRay(screenX: Float, screenY: Float): Ray? =
     Mat4.screenPointToRay(screenX, screenY, viewportWidth.toFloat(), viewportHeight.toFloat(), lastInvViewProj)
 
-  fun hitTestGizmo(screenX: Float, screenY: Float): GizmoAxis {
+  fun hitTestGizmo(screenX: Float, screenY: Float): GizmoAxis = try {
     val selId = selectedObjectId ?: return GizmoAxis.NONE
     if (activeTool == TransformTool.SELECT || selectionMode != SelectionMode.OBJECT) return GizmoAxis.NONE
     val ray = screenToRay(screenX, screenY) ?: return GizmoAxis.NONE
     val scene = sceneData
     if (scene.findObject(selId) == null) return GizmoAxis.NONE
     val pivot = computeSelectionPivot(scene, selId, mutableMapOf())
-    return gizmoRenderer.hitTest(ray, pivot, currentCamera.eyePosition(), activeTool)
+    gizmoRenderer.hitTest(ray, pivot, currentCamera.eyePosition(), activeTool)
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "hitTestGizmo failed", t)
+    GizmoAxis.NONE
   }
 
-  fun pickObject(screenX: Float, screenY: Float): String? {
+  fun pickObject(screenX: Float, screenY: Float): String? = try {
     val ray = screenToRay(screenX, screenY) ?: return null
     val scene = sceneData
     val cache = mutableMapOf<String, FloatArray>()
@@ -1397,73 +1563,96 @@ class ViewportRenderer(
       val world = scene.worldMatrix(obj.id, cache)
       val worldBox = localBox.transformed(world)
       val hit = ray.intersectAABB(worldBox)
-      if (hit != null && hit < bestDist) {
+      if (hit != null && hit.isFinite() && hit < bestDist) {
         bestDist = hit
         bestId = obj.id
       }
     }
-    return bestId
+    bestId
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "pickObject failed", t)
+    null
   }
 
-  fun pickVertex(screenX: Float, screenY: Float): Int? {
-    val sel = sceneData.findObject(selectedObjectId) ?: return null
+  fun pickVertex(screenX: Float, screenY: Float): Int? = try {
+    val scene = sceneData
+    val vp = lastViewProj
+    val vw = viewportWidth.toFloat()
+    val vh = viewportHeight.toFloat()
+    val sel = scene.findObject(selectedObjectId) ?: return null
     val prim = sel.primitives.firstOrNull() ?: return null
-    val world = sceneData.worldMatrix(sel.id)
-    val mvp = Mat4.multiply(lastViewProj, world)
+    val world = scene.worldMatrix(sel.id)
+    val mvp = Mat4.multiply(vp, world)
     var bestIdx: Int? = null
     var bestDist = 52f
-    for (v in 0 until prim.vertexCount) {
+    val maxVert = minOf(prim.vertexCount, prim.positions.size / 3)
+    for (v in 0 until maxVert) {
       val b = v * 3
-      if (b + 2 >= prim.positions.size) break
-      val pt = Mat4.projectToScreen(
-        Vec3(prim.positions[b], prim.positions[b + 1], prim.positions[b + 2]),
-        mvp, viewportWidth.toFloat(), viewportHeight.toFloat(),
-      ) ?: continue
+      val px = prim.positions[b]; val py = prim.positions[b + 1]; val pz = prim.positions[b + 2]
+      if (!px.isFinite() || !py.isFinite() || !pz.isFinite()) continue
+      val pt = Mat4.projectToScreen(Vec3(px, py, pz), mvp, vw, vh) ?: continue
       val d = hypot(pt.first - screenX, pt.second - screenY)
       if (d < bestDist) {
         bestDist = d
         bestIdx = v
       }
     }
-    return bestIdx
+    bestIdx
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "pickVertex failed", t)
+    null
   }
 
-  fun pickEdge(screenX: Float, screenY: Float): EdgeKey? {
-    val sel = sceneData.findObject(selectedObjectId) ?: return null
+  fun pickEdge(screenX: Float, screenY: Float): EdgeKey? = try {
+    val scene = sceneData
+    val vp = lastViewProj
+    val vw = viewportWidth.toFloat()
+    val vh = viewportHeight.toFloat()
+    val sel = scene.findObject(selectedObjectId) ?: return null
     val prim = sel.primitives.firstOrNull() ?: return null
-    val world = sceneData.worldMatrix(sel.id)
-    val mvp = Mat4.multiply(lastViewProj, world)
+    val world = scene.worldMatrix(sel.id)
+    val mvp = Mat4.multiply(vp, world)
+    val edges = getCachedEdges(prim)
+    val positions = prim.positions
     var bestEdge: EdgeKey? = null
     var bestDist = 42f
-    for (e in prim.uniqueEdges()) {
+    for (e in edges) {
       val a = e.a * 3; val b = e.b * 3
-      if (e.a < 0 || e.b < 0 || a + 2 >= prim.positions.size || b + 2 >= prim.positions.size) continue
-      val p0 = Mat4.projectToScreen(Vec3(prim.positions[a], prim.positions[a + 1], prim.positions[a + 2]), mvp, viewportWidth.toFloat(), viewportHeight.toFloat()) ?: continue
-      val p1 = Mat4.projectToScreen(Vec3(prim.positions[b], prim.positions[b + 1], prim.positions[b + 2]), mvp, viewportWidth.toFloat(), viewportHeight.toFloat()) ?: continue
+      if (e.a < 0 || e.b < 0 || a + 2 >= positions.size || b + 2 >= positions.size) continue
+      val p0 = Mat4.projectToScreen(Vec3(positions[a], positions[a + 1], positions[a + 2]), mvp, vw, vh) ?: continue
+      val p1 = Mat4.projectToScreen(Vec3(positions[b], positions[b + 1], positions[b + 2]), mvp, vw, vh) ?: continue
       val d = pointToSegDist2D(screenX, screenY, p0.first, p0.second, p1.first, p1.second)
       if (d < bestDist) {
         bestDist = d
         bestEdge = e
       }
     }
-    return bestEdge
+    bestEdge
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "pickEdge failed", t)
+    null
   }
 
-  fun pickFace(screenX: Float, screenY: Float): Int? {
-    val sel = sceneData.findObject(selectedObjectId) ?: return null
+  fun pickFace(screenX: Float, screenY: Float): Int? = try {
+    val scene = sceneData
+    val sel = scene.findObject(selectedObjectId) ?: return null
     val prim = sel.primitives.firstOrNull() ?: return null
     val ray = screenToRay(screenX, screenY) ?: return null
-    val world = sceneData.worldMatrix(sel.id)
-    return MeshEditor.pickTriangleFace(ray, prim, world)
+    val world = scene.worldMatrix(sel.id)
+    MeshEditor.pickTriangleFace(ray, prim, world)
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "pickFace failed", t)
+    null
   }
 
   data class MeshRayHit(val objectId: String, val worldPoint: Vec3, val localPoint: Vec3, val localNormal: Vec3)
 
-  fun pickSelectedMeshHit(screenX: Float, screenY: Float): MeshRayHit? {
-    val sel = sceneData.findObject(selectedObjectId) ?: return null
+  fun pickSelectedMeshHit(screenX: Float, screenY: Float): MeshRayHit? = try {
+    val scene = sceneData
+    val sel = scene.findObject(selectedObjectId) ?: return null
     val prim = sel.primitives.firstOrNull() ?: return null
     val ray = screenToRay(screenX, screenY) ?: return null
-    val world = sceneData.worldMatrix(sel.id)
+    val world = scene.worldMatrix(sel.id)
     val invWorld = Mat4.invert(world) ?: return null
     val faceIdx = MeshEditor.pickTriangleFace(ray, prim, world) ?: return null
     if (faceIdx < 0 || faceIdx * 3 + 2 >= prim.indices.size) return null
@@ -1482,10 +1671,13 @@ class ViewportRenderer(
     val denom = ray.direction.dot(worldNorm)
     val hitWorld = if (abs(denom) > 1e-4f) {
       val t = (worldPt - ray.origin).dot(worldNorm) / denom
-      if (t > 0f) ray.origin + ray.direction * t else worldPt
+      if (t.isFinite() && t > 0f) ray.origin + ray.direction * t else worldPt
     } else worldPt
     val hitLocal = Mat4.transformPoint(invWorld, hitWorld)
-    return MeshRayHit(sel.id, hitWorld, hitLocal, localNorm)
+    MeshRayHit(sel.id, hitWorld, hitLocal, localNorm)
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "pickSelectedMeshHit failed", t)
+    null
   }
 
   private fun pointToSegDist2D(px: Float, py: Float, x0: Float, y0: Float, x1: Float, y1: Float): Float {
@@ -1638,15 +1830,20 @@ class ViewportRenderer(
     return d
   }
 
-  private fun fillReusable(current: FloatBuffer?, arr: FloatArray): FloatBuffer {
-    val buf = if (current == null || current.capacity() < arr.size) {
-      val grow = maxOf(arr.size, if (current == null) 256 else current.capacity() * 2)
+  private fun fillReusable(current: FloatBuffer?, arr: FloatArray, length: Int = arr.size): FloatBuffer {
+    val safeLen = length.coerceIn(0, arr.size)
+    val buf = if (current == null || current.capacity() < safeLen) {
+      val doubled = if (current == null) 256 else minOf(current.capacity() * 2, 1_500_000)
+      val grow = maxOf(safeLen, doubled)
+      if (grow > 3_000_000) {
+        throw OutOfMemoryError("Staging buffer request too large: $grow floats")
+      }
       ByteBuffer.allocateDirect(grow * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     } else {
       current
     }
     buf.clear()
-    buf.put(arr)
+    if (safeLen > 0) buf.put(arr, 0, safeLen)
     buf.position(0)
     return buf
   }
@@ -1657,6 +1854,8 @@ class ViewportRenderer(
   private fun writeSizeStaging(arr: FloatArray): FloatBuffer = fillReusable(sizeStagingBuf, arr).also { sizeStagingBuf = it }
   private fun writeLinePosStaging(arr: FloatArray): FloatBuffer = fillReusable(linePosStagingBuf, arr).also { linePosStagingBuf = it }
   private fun writeLineColStaging(arr: FloatArray): FloatBuffer = fillReusable(lineColStagingBuf, arr).also { lineColStagingBuf = it }
+  private fun writeLinePosStagingSlice(arr: FloatArray, length: Int): FloatBuffer = fillReusable(linePosStagingBuf, arr, length).also { linePosStagingBuf = it }
+  private fun writeLineColStagingSlice(arr: FloatArray, length: Int): FloatBuffer = fillReusable(lineColStagingBuf, arr, length).also { lineColStagingBuf = it }
 
   private fun floatBuffer(arr: FloatArray): FloatBuffer =
     ByteBuffer.allocateDirect(arr.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(arr); position(0) }

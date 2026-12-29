@@ -142,18 +142,31 @@ object SceneManager {
       ?.mapNotNull { file ->
         runCatching {
           val root = JSONObject(file.readText())
-          val scenesArr = root.getJSONArray("scenes")
-          var objCount = 0
-          for (i in 0 until scenesArr.length()) {
-            objCount += scenesArr.getJSONObject(i).getJSONObject("sceneData").getJSONArray("objects").length()
+          if (root.optString("format") == "polyforge_project_v2") {
+            val payload = root.optString("payload", "")
+            val payloadRoot = if (payload.isNotEmpty()) runCatching { JSONObject(payload) }.getOrNull() else null
+            val sceneCount = payloadRoot?.optJSONArray("scenes")?.length() ?: 1
+            SavedProjectMeta(
+              fileName = file.name,
+              projectName = root.optString("projectName", file.nameWithoutExtension),
+              sceneCount = sceneCount,
+              objectCount = root.optInt("objectCount", 0),
+              savedAt = root.optLong("savedAt", file.lastModified()),
+            )
+          } else {
+            val scenesArr = root.getJSONArray("scenes")
+            var objCount = 0
+            for (i in 0 until scenesArr.length()) {
+              objCount += scenesArr.getJSONObject(i).getJSONObject("sceneData").getJSONArray("objects").length()
+            }
+            SavedProjectMeta(
+              fileName = file.name,
+              projectName = root.optString("projectName", file.nameWithoutExtension),
+              sceneCount = scenesArr.length(),
+              objectCount = objCount,
+              savedAt = root.optLong("savedAt", file.lastModified()),
+            )
           }
-          SavedProjectMeta(
-            fileName = file.name,
-            projectName = root.optString("projectName", file.nameWithoutExtension),
-            sceneCount = scenesArr.length(),
-            objectCount = objCount,
-            savedAt = root.optLong("savedAt", file.lastModified()),
-          )
         }.getOrNull()
       }
       ?.sortedByDescending { it.savedAt }
@@ -166,7 +179,7 @@ object SceneManager {
     val target = File(dir, File(fileName).name).canonicalFile
     require(target.path.startsWith(dir.path + File.separator)) { "Invalid project file path" }
     require(target.exists()) { "Saved project not found" }
-    deserializeBundle(target.readText()) ?: error("Corrupt project file")
+    ProjectRecoveryManager.unwrapBundle(target.readText(Charsets.UTF_8)).getOrThrow()
   }
 
   fun deleteSavedProject(context: Context, fileName: String): Boolean {
@@ -496,11 +509,18 @@ object SceneManager {
       for (pi in 0 until pa.length()) {
         val jp = pa.getJSONObject(pi)
         val pos = decodeFloatArray(jp.getString("positions"))
+        val rawNorm = decodeFloatArray(jp.getString("normals"))
+        val vCount = pos.size / 3
+        val safeNorm = if (rawNorm.size >= vCount * 3) rawNorm else FloatArray(vCount * 3).also { out ->
+          rawNorm.copyInto(out, 0, 0, minOf(rawNorm.size, out.size))
+          var n = (rawNorm.size / 3) * 3 + 1
+          while (n < out.size) { out[n] = 1f; n += 3 }
+        }
         prims.add(
           MeshPrimitive(
             id = jp.getString("id"),
             positions = pos,
-            normals = decodeFloatArray(jp.getString("normals")),
+            normals = safeNorm,
             uvs = jp.optString("uvs").takeIf { it.isNotBlank() }?.let { decodeFloatArray(it) },
             indices = decodeIntArray(jp.getString("indices")),
             materialId = jp.optString("materialId").takeIf { it.isNotBlank() && it != "null" },
@@ -572,12 +592,14 @@ object SceneManager {
     for (i in 0 until animArr.length()) {
       val ja = animArr.getJSONObject(i)
       val trArr = ja.optJSONArray("tracks") ?: JSONArray()
-      val tracks = (0 until trArr.length()).map { ti ->
+      val tracks = (0 until trArr.length()).mapNotNull { ti ->
         val jt = trArr.getJSONObject(ti)
+        val path = runCatching { AnimationPath.valueOf(jt.getString("path")) }.getOrNull() ?: return@mapNotNull null
+        val interp = runCatching { AnimationInterpolation.valueOf(jt.getString("interp")) }.getOrDefault(AnimationInterpolation.LINEAR)
         AnimationTrack(
           targetObjectId = jt.getString("targetObjectId"),
-          path = AnimationPath.valueOf(jt.getString("path")),
-          interpolation = AnimationInterpolation.valueOf(jt.getString("interp")),
+          path = path,
+          interpolation = interp,
           times = decodeFloatArray(jt.getString("times")),
           values = decodeFloatArray(jt.getString("values")),
         )
@@ -609,7 +631,7 @@ object SceneManager {
   }
 
   private fun decodeFloatArray(b64: String): FloatArray {
-    val bytes = Base64.decode(b64, Base64.NO_WRAP)
+    val bytes = runCatching { Base64.decode(b64, Base64.NO_WRAP) }.getOrNull() ?: return FloatArray(0)
     val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     val out = FloatArray(bytes.size / 4)
     for (i in out.indices) out[i] = bb.getFloat()
@@ -623,7 +645,7 @@ object SceneManager {
   }
 
   private fun decodeIntArray(b64: String): IntArray {
-    val bytes = Base64.decode(b64, Base64.NO_WRAP)
+    val bytes = runCatching { Base64.decode(b64, Base64.NO_WRAP) }.getOrNull() ?: return IntArray(0)
     val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     val out = IntArray(bytes.size / 4)
     for (i in out.indices) out[i] = bb.getInt()

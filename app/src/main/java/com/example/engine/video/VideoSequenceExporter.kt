@@ -190,10 +190,12 @@ object VideoSequenceExporter {
           inIdx = videoCodec.dequeueInputBuffer(20_000L)
         }
         if (inIdx >= 0) {
-          val inBuf = videoCodec.getInputBuffer(inIdx)!!
-          inBuf.clear()
-          inBuf.put(yuvBytes, 0, min(yuvBytes.size, inBuf.capacity()))
-          videoCodec.queueInputBuffer(inIdx, 0, min(yuvBytes.size, inBuf.capacity()), ptsUs, 0)
+          val inBuf = videoCodec.getInputBuffer(inIdx)
+          if (inBuf != null) {
+            inBuf.clear()
+            inBuf.put(yuvBytes, 0, min(yuvBytes.size, inBuf.capacity()))
+            videoCodec.queueInputBuffer(inIdx, 0, min(yuvBytes.size, inBuf.capacity()), ptsUs, 0)
+          }
         }
         drainCodec(videoCodec, isVideo = true, eos = false)
         onProgress(frameIdx + 1, totalFrames, "Encoding frame ${frameIdx + 1}/$totalFrames")
@@ -216,14 +218,16 @@ object VideoSequenceExporter {
           if (cancelled.get()) throw CancellationException("Sequence export cancelled")
           val inIdx = ac.dequeueInputBuffer(10_000L)
           if (inIdx >= 0) {
-            val count = min(chunkSamples, mixedPcm.size - sampleCursor)
-            val inBuf = ac.getInputBuffer(inIdx)!!
-            inBuf.clear()
-            inBuf.order(ByteOrder.LITTLE_ENDIAN)
-            for (k in 0 until count) inBuf.putShort(mixedPcm[sampleCursor + k])
-            val ptsUs = (sampleCursor.toLong() * 1_000_000L) / sampleRate
-            ac.queueInputBuffer(inIdx, 0, count * 2, ptsUs, 0)
-            sampleCursor += count
+            val inBuf = ac.getInputBuffer(inIdx)
+            if (inBuf != null) {
+              val count = min(chunkSamples, mixedPcm.size - sampleCursor)
+              inBuf.clear()
+              inBuf.order(ByteOrder.LITTLE_ENDIAN)
+              for (k in 0 until count) inBuf.putShort(mixedPcm[sampleCursor + k])
+              val ptsUs = (sampleCursor.toLong() * 1_000_000L) / sampleRate
+              ac.queueInputBuffer(inIdx, 0, count * 2, ptsUs, 0)
+              sampleCursor += count
+            }
           }
           drainCodec(ac, isVideo = false, eos = false)
         }
@@ -326,17 +330,19 @@ object VideoSequenceExporter {
         if (!inputDone) {
           val inIdx = codec.dequeueInputBuffer(5_000L)
           if (inIdx >= 0) {
-            val buf = codec.getInputBuffer(inIdx)!!
-            val sz = extractor.readSampleData(buf, 0)
-            if (sz < 0) {
-              codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-              inputDone = true
-            } else {
-              val pts = extractor.sampleTime
-              codec.queueInputBuffer(inIdx, 0, sz, pts, 0)
-              extractor.advance()
-              if (pts > (clip.trimEndSec * 1_000_000f).toLong()) {
+            val buf = codec.getInputBuffer(inIdx)
+            if (buf != null) {
+              val sz = extractor.readSampleData(buf, 0)
+              if (sz < 0) {
+                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 inputDone = true
+              } else {
+                val pts = extractor.sampleTime
+                codec.queueInputBuffer(inIdx, 0, sz, pts, 0)
+                extractor.advance()
+                if (pts > (clip.trimEndSec * 1_000_000f).toLong()) {
+                  inputDone = true
+                }
               }
             }
           }

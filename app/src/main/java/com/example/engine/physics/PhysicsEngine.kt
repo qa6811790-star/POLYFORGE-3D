@@ -210,14 +210,16 @@ class PhysicsWorld {
     val springs = mutableListOf<Spring>()
     val added = HashSet<Long>()
 
+    val vCount = cur.size / 3
     fun addEdge(a: Int, b: Int, stiffnessScale: Float = 1f) {
       val lo = minOf(a, b); val hi = maxOf(a, b)
+      if (lo < 0 || hi >= vCount) return
       val key = (lo.toLong() shl 32) or (hi.toLong() and 0xFFFFFFFFL)
       if (!added.add(key)) return
       val ax = cur[lo * 3]; val ay = cur[lo * 3 + 1]; val az = cur[lo * 3 + 2]
       val bx = cur[hi * 3]; val by = cur[hi * 3 + 1]; val bz = cur[hi * 3 + 2]
       val len = sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay) + (bz - az) * (bz - az))
-      if (len > 1e-4f) springs.add(Spring(lo, hi, len, (cfg.stiffness * stiffnessScale).coerceIn(0.1f, 1f)))
+      if (len.isFinite() && len > 1e-4f) springs.add(Spring(lo, hi, len, (cfg.stiffness * stiffnessScale).coerceIn(0.1f, 1f)))
     }
 
     var t = 0

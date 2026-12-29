@@ -147,7 +147,7 @@ object NodeGraphEngine {
       val node = nodeMap[nodeId] ?: return 0f
       val res = when (node.type) {
         NodeType.VALUE_INPUT, NodeType.GEOMETRY_DISPLACE -> node.value
-        NodeType.COLOR_INPUT -> (node.colorRgb[0] + node.colorRgb[1] + node.colorRgb[2]) / 3f
+        NodeType.COLOR_INPUT -> (node.colorRgb.getOrElse(0) { 0f } + node.colorRgb.getOrElse(1) { 0f } + node.colorRgb.getOrElse(2) { 0f }) / 3f
         NodeType.MATH_NODE -> {
           val a = incoming(nodeId, "A")?.let { evalFloat(it.fromNodeId, visiting) } ?: node.value
           val b = incoming(nodeId, "B")?.let { evalFloat(it.fromNodeId, visiting) } ?: 0.5f
@@ -176,9 +176,9 @@ object NodeGraphEngine {
           val b = incoming(nodeId, "B")?.let { evalColor(it.fromNodeId, visiting) } ?: node.colorRgb
           val fac = (incoming(nodeId, "Fac")?.let { evalFloat(it.fromNodeId, visiting) } ?: node.value).coerceIn(0f, 1f)
           floatArrayOf(
-            a[0] + (b[0] - a[0]) * fac,
-            a[1] + (b[1] - a[1]) * fac,
-            a[2] + (b[2] - a[2]) * fac,
+            a.getOrElse(0) { 0f } + (b.getOrElse(0) { 0f } - a.getOrElse(0) { 0f }) * fac,
+            a.getOrElse(1) { 0f } + (b.getOrElse(1) { 0f } - a.getOrElse(1) { 0f }) * fac,
+            a.getOrElse(2) { 0f } + (b.getOrElse(2) { 0f } - a.getOrElse(2) { 0f }) * fac,
           )
         }
         NodeType.MATH_NODE -> {
@@ -199,7 +199,11 @@ object NodeGraphEngine {
     }
 
     val colConn = incoming(outNode.id, "Base Color")
-    val rgb = colConn?.let { evalColor(it.fromNodeId, mutableSetOf()) } ?: baseMaterial.baseColor.sliceArray(0..2)
+    val rgb = colConn?.let { evalColor(it.fromNodeId, mutableSetOf()) } ?: floatArrayOf(
+      baseMaterial.baseColor.getOrElse(0) { 0.76f },
+      baseMaterial.baseColor.getOrElse(1) { 0.78f },
+      baseMaterial.baseColor.getOrElse(2) { 0.82f },
+    )
     val texId = colConn?.let { findTextureId(it.fromNodeId) } ?: baseMaterial.baseColorTextureId
     val metal = incoming(outNode.id, "Metallic")?.let { evalFloat(it.fromNodeId, mutableSetOf()) }?.coerceIn(0f, 1f) ?: baseMaterial.metallic
     val rough = incoming(outNode.id, "Roughness")?.let { evalFloat(it.fromNodeId, mutableSetOf()) }?.coerceIn(0.06f, 1f) ?: baseMaterial.roughness
@@ -216,11 +220,20 @@ object NodeGraphEngine {
     } else 2.8f
 
     return NodeEvalResult(
-      baseColor = floatArrayOf(rgb[0].coerceIn(0f, 1f), rgb[1].coerceIn(0f, 1f), rgb[2].coerceIn(0f, 1f), opacity),
+      baseColor = floatArrayOf(
+        rgb.getOrElse(0) { 0.76f }.coerceIn(0f, 1f),
+        rgb.getOrElse(1) { 0.78f }.coerceIn(0f, 1f),
+        rgb.getOrElse(2) { 0.82f }.coerceIn(0f, 1f),
+        opacity,
+      ),
       metallic = metal,
       roughness = rough,
       opacity = opacity,
-      emissive = floatArrayOf(emission[0].coerceIn(0f, 2f), emission[1].coerceIn(0f, 2f), emission[2].coerceIn(0f, 2f)),
+      emissive = floatArrayOf(
+        emission.getOrElse(0) { 0f }.coerceIn(0f, 2f),
+        emission.getOrElse(1) { 0f }.coerceIn(0f, 2f),
+        emission.getOrElse(2) { 0f }.coerceIn(0f, 2f),
+      ),
       textureId = texId,
       displaceStrength = dispStrength.coerceIn(-0.6f, 0.6f),
       displaceFrequency = dispFreq,
@@ -232,6 +245,7 @@ object NodeGraphEngine {
     if (kotlin.math.abs(strength) < 0.002f) return prim
     val pos = prim.positions.copyOf()
     val norm = prim.normals
+    if (norm.size < pos.size) return prim
     for (i in 0 until prim.vertexCount) {
       val b = i * 3
       val x = pos[b]; val y = pos[b + 1]; val z = pos[b + 2]
