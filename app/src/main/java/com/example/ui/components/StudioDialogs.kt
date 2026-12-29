@@ -193,6 +193,11 @@ fun StudioSettingsSheet(
   onSelectQualityPreset: (com.example.engine.device.QualityPreset) -> Unit = {},
   onToggleAdaptiveScaling: (Boolean) -> Unit = {},
   onRefreshDeviceInfo: () -> Unit = {},
+  powerEngineSnapshot: com.example.engine.power.PowerEngineSnapshot = com.example.engine.power.PowerEngineSnapshot(),
+  onConnectPowerEngine: () -> Unit = {},
+  onDisconnectPowerEngine: () -> Unit = {},
+  onRefreshPowerEngineTelemetry: () -> Unit = {},
+  onRequestPowerEngineProfile: (String) -> Unit = {},
 ) {
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -428,6 +433,14 @@ fun StudioSettingsSheet(
           }
         }
       }
+
+      PowerEngineSettingsSection(
+        snapshot = powerEngineSnapshot,
+        onConnect = onConnectPowerEngine,
+        onDisconnect = onDisconnectPowerEngine,
+        onRefreshTelemetry = onRefreshPowerEngineTelemetry,
+        onRequestProfile = onRequestPowerEngineProfile,
+      )
 
       Text(
         text = stringResource(R.string.section_lighting),

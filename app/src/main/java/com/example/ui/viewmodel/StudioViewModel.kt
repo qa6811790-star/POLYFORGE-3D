@@ -284,6 +284,9 @@ data class StudioUiState(
   val deviceHardwareProfile: com.example.engine.device.DeviceHardwareProfile? = null,
   val adaptivePerformanceProfile: com.example.engine.device.AdaptivePerformanceProfile =
     com.example.engine.device.AdaptivePerformanceEngine.computeProfile(null, com.example.engine.device.QualityPreset.AUTO),
+  // Separate companion app: POLYFORGE POWER ENGINE connection snapshot
+  val powerEngineSnapshot: com.example.engine.power.PowerEngineSnapshot =
+    com.example.engine.power.PowerEngineSnapshot(),
 ) {
   val activeWorkspaceConfig: com.example.engine.workspace.WorkspaceLayoutConfig
     get() = workspaceConfigs[activeWorkspace] ?: com.example.engine.workspace.WorkspaceManager.defaultConfig(activeWorkspace)
@@ -312,6 +315,8 @@ class StudioViewModel : ViewModel() {
   private val redoStack = ArrayDeque<SceneData>()
   private val maxHistory = 20
   private var gestureStartSnapshot: SceneData? = null
+  private var powerEngineManager: com.example.engine.power.PowerEngineConnectionManager? = null
+  private var powerEngineCollectJob: Job? = null
   private val memoryPressureListener = com.example.engine.diagnostics.MemoryPressureMonitor.Listener { critical ->
     onMemoryPressure(critical)
   }
@@ -3416,6 +3421,7 @@ class StudioViewModel : ViewModel() {
         )
       }
       restartAutoSaveLoop(appCtx)
+      ensurePowerEngineManager(appCtx).start()
     }
   }
 
@@ -4326,11 +4332,66 @@ class StudioViewModel : ViewModel() {
     }
   }
 
+  private fun ensurePowerEngineManager(
+    context: Context,
+  ): com.example.engine.power.PowerEngineConnectionManager {
+    powerEngineManager?.let { return it }
+    val manager = com.example.engine.power.PowerEngineConnectionManager(
+      context = context.applicationContext,
+      initialConfig = com.example.engine.power.PowerEngineEndpointConfig.UNCONFIGURED,
+    )
+    powerEngineManager = manager
+    powerEngineCollectJob?.cancel()
+    powerEngineCollectJob = viewModelScope.launch {
+      manager.state.collect { snap ->
+        _uiState.update { it.copy(powerEngineSnapshot = snap) }
+      }
+    }
+    return manager
+  }
+
+  /**
+   * Configures the real companion POLYFORGE POWER ENGINE endpoint (package name, service
+   * class name, and allowed SHA-256 signing certificate fingerprint) once available.
+   */
+  fun configurePowerEngineEndpoint(
+    context: Context,
+    config: com.example.engine.power.PowerEngineEndpointConfig,
+  ) {
+    ensurePowerEngineManager(context).updateEndpointConfig(config)
+  }
+
+  fun connectPowerEngine(context: Context) {
+    ensurePowerEngineManager(context).connect(manual = true)
+  }
+
+  fun disconnectPowerEngine() {
+    powerEngineManager?.disconnect()
+  }
+
+  fun refreshPowerEngineTelemetry() {
+    powerEngineManager?.refreshTelemetry()
+  }
+
+  fun requestPowerEngineProfile(profileId: String) {
+    val manager = powerEngineManager
+    if (manager == null) {
+      showStatus("Power Engine is not connected")
+      return
+    }
+    manager.requestPerformanceProfile(profileId) { _, msg ->
+      showStatus(msg)
+    }
+  }
+
   override fun onCleared() {
     autoSaveJob?.cancel()
     playbackJob?.cancel()
     statusJob?.cancel()
     simLoopJob?.cancel()
+    powerEngineCollectJob?.cancel()
+    powerEngineManager?.dispose()
+    powerEngineManager = null
     importCancelled.set(true)
     importJob?.cancel()
     universalExportCancelled.set(true)

@@ -47,6 +47,7 @@ class ViewportRenderer(
 ) : GLSurfaceView.Renderer {
 
   private class GpuMesh(
+    val vertexCount: Int,
     val posBuf: FloatBuffer,
     val normBuf: FloatBuffer,
     val uvBuf: FloatBuffer,
@@ -695,18 +696,23 @@ class ViewportRenderer(
       GLES20.glClearColor(1f, 1f, 1f, 1f)
       GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
       GLES20.glUseProgram(shadowProgram)
-      GLES20.glEnableVertexAttribArray(sPosLoc)
+      if (sPosLoc >= 0) GLES20.glEnableVertexAttribArray(sPosLoc)
       GLES20.glEnable(GLES20.GL_CULL_FACE)
       GLES20.glCullFace(GLES20.GL_FRONT)
       for (entry in opaqueDrawList) {
         val gpuMesh = getOrUploadMesh(entry.prim) ?: continue
+        val drawCount = (gpuMesh.indexCount / 3) * 3
+        if (drawCount <= 0 || sPosLoc < 0) continue
         Matrix.multiplyMM(mvpMat, 0, lightSpaceMat, 0, entry.world, 0)
         GLES20.glUniformMatrix4fv(sLightMvpLoc, 1, false, mvpMat, 0)
-        val pBuf = if (entry.overridePos != null) writePosStaging(entry.overridePos) else gpuMesh.posBuf
+        val requiredPosFloats = gpuMesh.vertexCount * 3
+        val pBuf = if (entry.overridePos != null && entry.overridePos.size >= requiredPosFloats) {
+          writePosStaging(entry.overridePos, requiredPosFloats)
+        } else {
+          gpuMesh.posBuf
+        }
         pBuf.position(0)
         GLES20.glVertexAttribPointer(sPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
-        val drawCount = (gpuMesh.indexCount / 3) * 3
-        if (drawCount <= 0) continue
         if (gpuMesh.idxBufShort != null) {
           gpuMesh.idxBufShort.position(0)
           GLES20.glDrawElements(GLES20.GL_TRIANGLES, drawCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
@@ -716,7 +722,7 @@ class ViewportRenderer(
         }
       }
       GLES20.glCullFace(GLES20.GL_BACK)
-      GLES20.glDisableVertexAttribArray(sPosLoc)
+      if (sPosLoc >= 0) GLES20.glDisableVertexAttribArray(sPosLoc)
       GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
       shadowMapTexToBind = shadowColorTex
     } else {
@@ -773,9 +779,9 @@ class ViewportRenderer(
       GLES20.glUniform1f(mExposureLoc, currentSettings.exposure)
       GLES20.glUniform1f(mSolidModeLoc, if (currentSettings.shadingMode == ShadingMode.SOLID) 1f else 0f)
 
-      GLES20.glEnableVertexAttribArray(mPosLoc)
-      GLES20.glEnableVertexAttribArray(mNormLoc)
-      GLES20.glEnableVertexAttribArray(mUvLoc)
+      if (mPosLoc >= 0) GLES20.glEnableVertexAttribArray(mPosLoc)
+      if (mNormLoc >= 0) GLES20.glEnableVertexAttribArray(mNormLoc)
+      if (mUvLoc >= 0) GLES20.glEnableVertexAttribArray(mUvLoc)
 
       if (isBlend) {
         GLES20.glEnable(GLES20.GL_BLEND)
@@ -845,19 +851,34 @@ class ViewportRenderer(
           GLES20.glUniform1f(mHasNormalMapLoc, 0f)
         }
 
-        val pBuf = if (entry.overridePos != null) writePosStaging(entry.overridePos) else gpuMesh.posBuf
-        val nBuf = if (entry.overrideNorm != null) writeNormStaging(entry.overrideNorm) else gpuMesh.normBuf
-        pBuf.position(0)
-        nBuf.position(0)
-        gpuMesh.uvBuf.position(0)
-        GLES20.glVertexAttribPointer(mPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
-        GLES20.glVertexAttribPointer(mNormLoc, 3, GLES20.GL_FLOAT, false, 0, nBuf)
-        GLES20.glVertexAttribPointer(mUvLoc, 2, GLES20.GL_FLOAT, false, 0, gpuMesh.uvBuf)
+        val requiredPosFloats = gpuMesh.vertexCount * 3
+        val pBuf = if (entry.overridePos != null && entry.overridePos.size >= requiredPosFloats) {
+          writePosStaging(entry.overridePos, requiredPosFloats)
+        } else {
+          gpuMesh.posBuf
+        }
+        val nBuf = if (entry.overrideNorm != null && entry.overrideNorm.size >= requiredPosFloats) {
+          writeNormStaging(entry.overrideNorm, requiredPosFloats)
+        } else {
+          gpuMesh.normBuf
+        }
 
         if (currentSettings.shadingMode != ShadingMode.WIREFRAME) {
+          pBuf.position(0)
+          nBuf.position(0)
+          gpuMesh.uvBuf.position(0)
+          if (mPosLoc >= 0) GLES20.glVertexAttribPointer(mPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
+          if (mNormLoc >= 0) {
+            GLES20.glEnableVertexAttribArray(mNormLoc)
+            GLES20.glVertexAttribPointer(mNormLoc, 3, GLES20.GL_FLOAT, false, 0, nBuf)
+          }
+          if (mUvLoc >= 0) {
+            GLES20.glEnableVertexAttribArray(mUvLoc)
+            GLES20.glVertexAttribPointer(mUvLoc, 2, GLES20.GL_FLOAT, false, 0, gpuMesh.uvBuf)
+          }
           GLES20.glUniform1f(mIsWireTintLoc, 0f)
           val drawCount = (gpuMesh.indexCount / 3) * 3
-          if (drawCount > 0) {
+          if (drawCount > 0 && mPosLoc >= 0) {
             if (gpuMesh.idxBufShort != null) {
               gpuMesh.idxBufShort.position(0)
               GLES20.glDrawElements(GLES20.GL_TRIANGLES, drawCount, GLES20.GL_UNSIGNED_SHORT, gpuMesh.idxBufShort)
@@ -882,10 +903,16 @@ class ViewportRenderer(
             GLES20.glUniform3f(mWireColorLoc, 0.22f, 0.26f, 0.34f)
             GLES20.glLineWidth(1.2f)
           }
-          if (gpuMesh.wireVertCount > 0) {
+          val safeWireVerts = minOf(gpuMesh.wireVertCount, gpuMesh.wireBuf.capacity() / 3)
+          if (safeWireVerts > 0 && mPosLoc >= 0) {
+            // CRITICAL: Disable normal and UV attribute arrays before drawing wireBuf.
+            // wireVertCount is 3x-6x larger than vertexCount; leaving normBuf/uvBuf enabled
+            // causes the native GLES driver to read past their direct ByteBuffers (SIGSEGV / SEGV_ACCERR).
+            if (mNormLoc >= 0) GLES20.glDisableVertexAttribArray(mNormLoc)
+            if (mUvLoc >= 0) GLES20.glDisableVertexAttribArray(mUvLoc)
             gpuMesh.wireBuf.position(0)
             GLES20.glVertexAttribPointer(mPosLoc, 3, GLES20.GL_FLOAT, false, 0, gpuMesh.wireBuf)
-            GLES20.glDrawArrays(GLES20.GL_LINES, 0, gpuMesh.wireVertCount)
+            GLES20.glDrawArrays(GLES20.GL_LINES, 0, safeWireVerts)
           }
         }
       }
@@ -893,9 +920,9 @@ class ViewportRenderer(
       GLES20.glDepthMask(true)
       GLES20.glDisable(GLES20.GL_BLEND)
       GLES20.glEnable(GLES20.GL_CULL_FACE)
-      GLES20.glDisableVertexAttribArray(mPosLoc)
-      GLES20.glDisableVertexAttribArray(mNormLoc)
-      GLES20.glDisableVertexAttribArray(mUvLoc)
+      if (mPosLoc >= 0) GLES20.glDisableVertexAttribArray(mPosLoc)
+      if (mNormLoc >= 0) GLES20.glDisableVertexAttribArray(mNormLoc)
+      if (mUvLoc >= 0) GLES20.glDisableVertexAttribArray(mUvLoc)
     }
 
     renderList(opaqueDrawList, false)
@@ -1581,6 +1608,7 @@ class ViewportRenderer(
       wireBuf.position(0)
 
       val mesh = GpuMesh(
+        vertexCount = vCount,
         posBuf = posBuf,
         normBuf = normBuf,
         uvBuf = uvBuf,
@@ -2158,8 +2186,10 @@ class ViewportRenderer(
     return buf
   }
 
-  private fun writePosStaging(arr: FloatArray): FloatBuffer = fillReusable(posStagingBuf, arr).also { posStagingBuf = it }
-  private fun writeNormStaging(arr: FloatArray): FloatBuffer = fillReusable(normStagingBuf, arr).also { normStagingBuf = it }
+  private fun writePosStaging(arr: FloatArray, length: Int = arr.size): FloatBuffer =
+    fillReusable(posStagingBuf, arr, length).also { posStagingBuf = it }
+  private fun writeNormStaging(arr: FloatArray, length: Int = arr.size): FloatBuffer =
+    fillReusable(normStagingBuf, arr, length).also { normStagingBuf = it }
   private fun writeColStaging(arr: FloatArray): FloatBuffer = fillReusable(colStagingBuf, arr).also { colStagingBuf = it }
   private fun writeSizeStaging(arr: FloatArray): FloatBuffer = fillReusable(sizeStagingBuf, arr).also { sizeStagingBuf = it }
   private fun writeLinePosStaging(arr: FloatArray): FloatBuffer = fillReusable(linePosStagingBuf, arr).also { linePosStagingBuf = it }

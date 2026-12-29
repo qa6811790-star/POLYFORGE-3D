@@ -882,6 +882,11 @@ fun StudioScreen(
       onSelectQualityPreset = { viewModel.setQualityPreset(it) },
       onToggleAdaptiveScaling = { viewModel.setAdaptivePerformanceEnabled(it) },
       onRefreshDeviceInfo = { viewModel.refreshDeviceDiagnostics(context) },
+      powerEngineSnapshot = state.powerEngineSnapshot,
+      onConnectPowerEngine = { viewModel.connectPowerEngine(context) },
+      onDisconnectPowerEngine = { viewModel.disconnectPowerEngine() },
+      onRefreshPowerEngineTelemetry = { viewModel.refreshPowerEngineTelemetry() },
+      onRequestPowerEngineProfile = { viewModel.requestPowerEngineProfile(it) },
     )
   }
 

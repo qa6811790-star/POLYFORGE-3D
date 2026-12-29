@@ -114,4 +114,14 @@
     <string name="error_unsupported_format">Unsupported file format. Please select a .glb or .gltf 3D model file.</string>
     <string name="error_import_failed">Could not load 3D model</string>
     <string name="error_external_buffers">External .bin or texture files referenced by this .gltf could not be loaded. Try an embedded .glb file.</string>
+
+    <string name="section_power_engine">Power Engine Companion</string>
+    <string name="power_engine_title">POLYFORGE POWER ENGINE</string>
+    <string name="power_engine_profiles_label">Requested Performance Profile</string>
+    <string name="power_engine_connect">Connect / Retry</string>
+    <string name="power_engine_connecting">Connecting…</string>
+    <string name="power_engine_disconnect">Disconnect</string>
+    <string name="power_engine_awaiting_config">Endpoint Not Configured</string>
+    <string name="power_engine_security_note">Uses explicit Bound Service IPC with package and SHA-256 signing certificate verification. No root access or unrestricted hardware control is requested. Metrics depend on standard Android-permitted data exposed by the companion app. If not installed, POLYFORGE runs normally.</string>
+    <string name="action_refresh">Refresh</string>
 </resources>

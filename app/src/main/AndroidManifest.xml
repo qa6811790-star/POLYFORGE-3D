@@ -11,6 +11,17 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!--
+        POLYFORGE POWER ENGINE (separate companion APK) package visibility template.
+        Replace the placeholder values below with the real Power Engine package name
+        once it is finalized, then uncomment so Android 11+ (API 30+) allows explicit
+        service discovery via PackageManager.resolveService().
+
+        <queries>
+            <package android:name="REPLACE_WITH_ACTUAL_POWER_ENGINE_PACKAGE_NAME" />
+        </queries>
+    -->
+
     <application
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
