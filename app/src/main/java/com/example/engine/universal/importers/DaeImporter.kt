@@ -276,9 +276,11 @@ object DaeImporter {
               }
               curGeoId = null
             }
-            "yfov" -> if (curCamId != null && text.isNotEmpty()) {
-              val fov = ImportValidationEngine.parseFiniteFloat(text, 37.8f).coerceIn(8f, 110f)
-              cameras[curCamId!!] = CameraSettings(fovDeg = fov, focalLengthMm = CameraSettings.focalLengthFromFov(fov))
+            "yfov" -> curCamId?.let { camId ->
+              if (text.isNotEmpty()) {
+                val fov = ImportValidationEngine.parseFiniteFloat(text, 37.8f).coerceIn(8f, 110f)
+                cameras[camId] = CameraSettings(fovDeg = fov, focalLengthMm = CameraSettings.focalLengthFromFov(fov))
+              }
             }
             "camera" -> {
               curCamId?.let { cameras.putIfAbsent(it, CameraSettings()) }

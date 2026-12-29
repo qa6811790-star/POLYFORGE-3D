@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -25,15 +24,25 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.ViewInAr
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,21 +60,28 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.engine.ai3d.Ai3DConfigState
 import com.example.engine.ai3d.Ai3DFormat
 import com.example.engine.ai3d.Ai3DGeneratedAsset
 import com.example.engine.ai3d.Ai3DGenerationRequest
-import com.example.engine.ai3d.Ai3DGeneratorEngine
 import com.example.engine.ai3d.Ai3DJobState
 import com.example.engine.ai3d.Ai3DJobStatus
 import com.example.engine.ai3d.Ai3DMode
+import com.example.engine.ai3d.Ai3DProvider
+import com.example.engine.ai3d.Ai3DServiceConfig
 import com.example.engine.ai3d.Ai3DStyle
 import com.example.ui.theme.StudioBgDeep
 import com.example.ui.theme.StudioBorder
@@ -88,10 +104,15 @@ import kotlin.math.roundToInt
 @Composable
 fun Ai3DGeneratorSheet(
   request: Ai3DGenerationRequest,
+  serviceConfig: Ai3DServiceConfig,
+  isTestingConnection: Boolean,
   status: Ai3DJobStatus,
   generatedAsset: Ai3DGeneratedAsset?,
   onDismiss: () -> Unit,
   onUpdateRequest: ((Ai3DGenerationRequest) -> Ai3DGenerationRequest) -> Unit,
+  onSaveConfig: (provider: Ai3DProvider, proxyUrl: String, proxyToken: String?, meshyKey: String?) -> Unit,
+  onTestConnection: () -> Unit,
+  onClearConfig: () -> Unit,
   onPickReferenceImage: () -> Unit,
   onGenerate: () -> Unit,
   onCancel: () -> Unit,
@@ -99,10 +120,28 @@ fun Ai3DGeneratorSheet(
   onSaveToAssetLibrary: (Ai3DGeneratedAsset) -> Unit,
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-  val provider = Ai3DGeneratorEngine.activeProvider(request.backendProxyUrl)
+  var showSettings by remember { mutableStateOf(!serviceConfig.hasAnyProviderConfigured) }
+  var draftProvider by remember(serviceConfig.preferredProvider) { mutableStateOf(serviceConfig.preferredProvider) }
+  var draftProxyUrl by remember(serviceConfig.backendProxyUrl) { mutableStateOf(serviceConfig.backendProxyUrl) }
+  var draftProxyToken by remember { mutableStateOf("") }
+  var draftMeshyKey by remember { mutableStateOf("") }
+  var showSecret by remember { mutableStateOf(false) }
+
+  val isConfigured = serviceConfig.hasAnyProviderConfigured
   val isBusy = status.state in setOf(
     Ai3DJobState.SUBMITTING, Ai3DJobState.QUEUED, Ai3DJobState.IN_PROGRESS, Ai3DJobState.DOWNLOADING,
   )
+
+  val (statusBg, statusBorder, statusIconTint, statusIcon) = when (serviceConfig.configState) {
+    Ai3DConfigState.CONNECTED -> Quad(StudioCyanDim.copy(alpha = 0.45f), StudioSuccess, StudioSuccess, Icons.Rounded.CloudDone)
+    Ai3DConfigState.CONFIGURED_UNTESTED -> Quad(StudioCyanDim.copy(alpha = 0.35f), StudioCyan, StudioCyan, Icons.Rounded.CheckCircle)
+    Ai3DConfigState.NOT_CONFIGURED -> Quad(StudioSurfaceElevated, StudioBorder, StudioTextMuted, Icons.Rounded.CloudOff)
+    Ai3DConfigState.INVALID_URL,
+    Ai3DConfigState.AUTH_FAILED,
+    Ai3DConfigState.OFFLINE,
+    Ai3DConfigState.CONNECTION_FAILED,
+    -> Quad(StudioDangerDim.copy(alpha = 0.55f), StudioDanger.copy(alpha = 0.8f), StudioDanger, Icons.Rounded.WarningAmber)
+  }
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -128,7 +167,10 @@ fun Ai3DGeneratorSheet(
         Spacer(Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
           Text("AI 3D Generator", style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
-          Text("CREATE. ANIMATE. RENDER. • Real Cloud API", style = StudioMonoStyle, color = StudioTextMuted)
+          Text("Real Cloud 3D API • Encrypted Keystore Vault", style = StudioMonoStyle, color = StudioTextMuted)
+        }
+        IconButton(onClick = { showSettings = !showSettings }, modifier = Modifier.testTag("ai3d_toggle_settings_button")) {
+          Icon(Icons.Rounded.Settings, contentDescription = "Service Settings", tint = if (showSettings) StudioCyan else StudioTextSecondary)
         }
         IconButton(onClick = onDismiss, modifier = Modifier.testTag("close_ai3d_button")) {
           Icon(Icons.Rounded.Close, contentDescription = "Close", tint = StudioTextSecondary)
@@ -143,39 +185,205 @@ fun Ai3DGeneratorSheet(
         // Cloud Backend Configuration Status
         Surface(
           shape = RoundedCornerShape(10.dp),
-          color = if (provider != null) StudioCyanDim.copy(alpha = 0.45f) else StudioDangerDim.copy(alpha = 0.55f),
-          border = BorderStroke(1.dp, if (provider != null) StudioCyan else StudioDanger.copy(alpha = 0.65f)),
-          modifier = Modifier.fillMaxWidth(),
+          color = statusBg,
+          border = BorderStroke(1.dp, statusBorder),
+          modifier = Modifier.fillMaxWidth().testTag("ai3d_status_banner"),
         ) {
-          Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(
-              if (provider != null) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
-              contentDescription = null,
-              tint = if (provider != null) StudioSuccess else StudioDanger,
-              modifier = Modifier.size(20.dp),
-            )
-            Text(
-              text = if (provider != null) {
-                "Connected to ${provider.label}. Generated GLB/GLTF meshes are real downloaded geometry."
-              } else {
-                "No cloud 3D service configured yet. Enter a secure HTTPS backend proxy URL below (recommended) or configure MESHY_API_KEY in AI Studio Secrets."
-              },
-              style = MaterialTheme.typography.bodySmall,
-              color = StudioTextPrimary,
-            )
+          Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(statusIcon, contentDescription = null, tint = statusIconTint, modifier = Modifier.size(20.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text(serviceConfig.configState.label, style = MaterialTheme.typography.labelLarge, color = StudioTextPrimary)
+              Text(serviceConfig.statusMessage, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+            }
           }
         }
 
-        // Secure Proxy Endpoint (no API key fields in client UI)
-        OutlinedTextField(
-          value = request.backendProxyUrl,
-          onValueChange = { url -> onUpdateRequest { it.copy(backendProxyUrl = url) } },
-          label = { Text("HTTPS Backend Proxy URL (Optional)") },
-          placeholder = { Text("https://your-3d-proxy.example.com", color = StudioTextMuted) },
-          singleLine = true,
+        // Expandable Service Configuration Panel
+        Surface(
           shape = RoundedCornerShape(10.dp),
-          modifier = Modifier.fillMaxWidth().testTag("ai3d_proxy_input"),
-        )
+          color = StudioSurface,
+          border = BorderStroke(1.dp, if (showSettings) StudioCyan.copy(alpha = 0.65f) else StudioBorder),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clickable { showSettings = !showSettings },
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Rounded.Lock, contentDescription = null, tint = StudioCyan, modifier = Modifier.size(16.dp))
+                Text("Service Settings (HTTPS Proxy / API Key)", style = MaterialTheme.typography.labelLarge, color = StudioTextPrimary)
+              }
+              Icon(
+                if (showSettings) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (showSettings) "Collapse settings" else "Expand settings",
+                tint = StudioTextSecondary,
+              )
+            }
+
+            if (showSettings) {
+              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Ai3DProvider.entries.forEach { p ->
+                  val sel = draftProvider == p
+                  Box(
+                    modifier = Modifier
+                      .weight(1f)
+                      .minimumInteractiveComponentSize()
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(if (sel) StudioCyanDim else StudioSurfaceElevated)
+                      .border(1.dp, if (sel) StudioCyan else StudioBorder, RoundedCornerShape(8.dp))
+                      .clickable { draftProvider = p }
+                      .padding(horizontal = 8.dp, vertical = 8.dp)
+                      .testTag("ai3d_provider_${p.name.lowercase()}"),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    Text(
+                      if (p == Ai3DProvider.CUSTOM_PROXY) "HTTPS Proxy" else "Meshy API",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = if (sel) StudioCyan else StudioTextSecondary,
+                    )
+                  }
+                }
+              }
+
+              if (draftProvider == Ai3DProvider.CUSTOM_PROXY) {
+                OutlinedTextField(
+                  value = draftProxyUrl,
+                  onValueChange = { url ->
+                    draftProxyUrl = url
+                    onUpdateRequest { it.copy(backendProxyUrl = url) }
+                  },
+                  label = { Text("HTTPS Backend Proxy URL") },
+                  placeholder = { Text("https://your-3d-proxy.example.com", color = StudioTextMuted) },
+                  singleLine = true,
+                  shape = RoundedCornerShape(10.dp),
+                  modifier = Modifier.fillMaxWidth().testTag("ai3d_proxy_input"),
+                )
+                OutlinedTextField(
+                  value = draftProxyToken,
+                  onValueChange = { draftProxyToken = it },
+                  label = {
+                    Text(
+                      if (serviceConfig.hasStoredProxyToken) "Proxy Auth Token (Saved: ${serviceConfig.maskedProxyToken})"
+                      else "Proxy Auth Bearer Token (Optional)"
+                    )
+                  },
+                  placeholder = { Text("Stored in Android Keystore", color = StudioTextMuted) },
+                  singleLine = true,
+                  visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                  trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                      Icon(
+                        if (showSecret) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showSecret) "Hide secret" else "Show secret",
+                      )
+                    }
+                  },
+                  shape = RoundedCornerShape(10.dp),
+                  modifier = Modifier.fillMaxWidth().testTag("ai3d_proxy_token_input"),
+                )
+              } else {
+                OutlinedTextField(
+                  value = draftMeshyKey,
+                  onValueChange = { draftMeshyKey = it },
+                  label = {
+                    Text(
+                      when {
+                        serviceConfig.hasStoredMeshyKey -> "Meshy API Key (Saved: ${serviceConfig.maskedMeshyKey})"
+                        serviceConfig.hasBuildConfigMeshyKey -> "Meshy API Key (Provided via Build Secrets)"
+                        else -> "Meshy API Key"
+                      }
+                    )
+                  },
+                  placeholder = { Text("Encrypted in Android Keystore", color = StudioTextMuted) },
+                  singleLine = true,
+                  visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                  trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                      Icon(
+                        if (showSecret) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showSecret) "Hide API key" else "Show API key",
+                      )
+                    }
+                  },
+                  shape = RoundedCornerShape(10.dp),
+                  modifier = Modifier.fillMaxWidth().testTag("ai3d_meshy_key_input"),
+                )
+              }
+
+              Text(
+                "Recommended: use an HTTPS backend proxy so provider keys stay off the device. Credentials entered here are encrypted with Android Keystore AES-256-GCM and never written in plaintext or hardcoded in the APK.",
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioTextMuted,
+              )
+
+              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                  onClick = {
+                    onSaveConfig(
+                      draftProvider,
+                      draftProxyUrl,
+                      draftProxyToken.takeIf { it.isNotBlank() },
+                      draftMeshyKey.takeIf { it.isNotBlank() },
+                    )
+                    draftProxyToken = ""
+                    draftMeshyKey = ""
+                  },
+                  colors = ButtonDefaults.buttonColors(containerColor = StudioCyan, contentColor = StudioBgDeep),
+                  shape = RoundedCornerShape(8.dp),
+                  modifier = Modifier.weight(1f).testTag("ai3d_save_config_button"),
+                ) {
+                  Text("Save")
+                }
+                OutlinedButton(
+                  onClick = {
+                    onSaveConfig(
+                      draftProvider,
+                      draftProxyUrl,
+                      draftProxyToken.takeIf { it.isNotBlank() },
+                      draftMeshyKey.takeIf { it.isNotBlank() },
+                    )
+                    draftProxyToken = ""
+                    draftMeshyKey = ""
+                    onTestConnection()
+                  },
+                  enabled = !isTestingConnection,
+                  shape = RoundedCornerShape(8.dp),
+                  modifier = Modifier.weight(1.3f).testTag("ai3d_test_connection_button"),
+                ) {
+                  if (isTestingConnection) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = StudioCyan)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Testing…")
+                  } else {
+                    Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Test")
+                  }
+                }
+                IconButton(
+                  onClick = {
+                    draftProxyUrl = ""
+                    draftProxyToken = ""
+                    draftMeshyKey = ""
+                    onClearConfig()
+                  },
+                  modifier = Modifier.testTag("ai3d_clear_config_button"),
+                ) {
+                  Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear saved credentials", tint = StudioDanger)
+                }
+              }
+            }
+          }
+        }
 
         // Mode Switcher
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -304,14 +512,14 @@ fun Ai3DGeneratorSheet(
         } else {
           Button(
             onClick = onGenerate,
-            enabled = provider != null && (if (request.mode == Ai3DMode.TEXT_TO_3D) request.prompt.trim().length >= 3 else request.imageUri != null),
+            enabled = isConfigured && (if (request.mode == Ai3DMode.TEXT_TO_3D) request.prompt.trim().length >= 3 else request.imageUri != null),
             colors = ButtonDefaults.buttonColors(containerColor = StudioCyan, contentColor = StudioBgDeep),
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("ai3d_generate_button"),
           ) {
             Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Generate 3D Model")
+            Text(if (isConfigured) "Generate 3D Model" else "Configure Service First")
           }
         }
 
@@ -392,6 +600,8 @@ fun Ai3DGeneratorSheet(
     }
   }
 }
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
 private fun SelectableAiChip(label: String, selected: Boolean, onClick: () -> Unit) {

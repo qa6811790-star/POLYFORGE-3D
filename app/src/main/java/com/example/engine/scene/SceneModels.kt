@@ -61,6 +61,7 @@ enum class ShadingMode {
   SOLID,
   MATERIAL,
   WIREFRAME,
+  RENDERED,
 }
 
 enum class CameraPreset {
@@ -78,6 +79,52 @@ enum class AlphaMode {
   MASK,
   BLEND,
 }
+
+enum class InterfaceMode(val label: String) {
+  AUTO("Automatic"),
+  MOBILE("Mobile"),
+  DESKTOP("Desktop"),
+}
+
+enum class TransformSpace(val label: String) {
+  GLOBAL("Global"),
+  LOCAL("Local"),
+}
+
+enum class SnapMode(val label: String) {
+  OFF("Off"),
+  GRID("Grid"),
+  INCREMENT("Incr"),
+  VERTEX("Vert"),
+  EDGE("Edge"),
+  FACE("Face"),
+}
+
+enum class ViewportProjectionMode(val label: String) {
+  PERSPECTIVE("Persp"),
+  ORTHOGRAPHIC("Ortho"),
+}
+
+enum class ImageImportMode(val label: String) {
+  PLANE("Image Plane"),
+  REFERENCE("Reference"),
+}
+
+data class ImagePlaneSettings(
+  val mode: ImageImportMode = ImageImportMode.PLANE,
+  val sourceName: String = "",
+  val mimeType: String = "image/png",
+  val originalWidth: Int = 1,
+  val originalHeight: Int = 1,
+  val decodedWidth: Int = 1,
+  val decodedHeight: Int = 1,
+  val maxResolution: Int = 2048,
+  val sourceUriString: String? = null,
+  val opacity: Float = 1.0f,
+  val preserveAspectRatio: Boolean = true,
+  val doubleSided: Boolean = true,
+  val hasAlpha: Boolean = false,
+)
 
 // STEP 7: Professional Camera & Cinematic Lighting Models
 
@@ -360,6 +407,7 @@ data class SceneObject(
   val primitives: List<MeshPrimitive> = emptyList(),
   val visible: Boolean = true,
   val locked: Boolean = false,
+  val hideFromRender: Boolean = false,
   val isImported: Boolean = false,
   val sourceFileName: String? = null,
   val primitiveKind: PrimitiveKind? = null,
@@ -367,6 +415,7 @@ data class SceneObject(
   val skinId: String? = null,
   val cameraSettings: CameraSettings? = null,
   val lightSettings: LightSettings? = null,
+  val imagePlaneSettings: ImagePlaneSettings? = null,
 ) {
   val effectiveCamera: CameraSettings
     get() = cameraSettings ?: CameraSettings()
@@ -473,11 +522,25 @@ data class SceneData(
 data class ViewportSettings(
   val showGrid: Boolean = true,
   val showAxes: Boolean = true,
+  val showFloor: Boolean = true,
+  val showCursor3D: Boolean = true,
+  val cursor3DPos: Vec3 = Vec3.ZERO,
+  val showObjectOrigin: Boolean = true,
+  val showSelectionOutline: Boolean = true,
+  val showCameraGuides: Boolean = true,
+  val showLightGuides: Boolean = true,
+  val showMeasurements: Boolean = false,
   val showHelpers: Boolean = true,
   val showBones: Boolean = true,
   val showWireframeOverlay: Boolean = false,
   val showStats: Boolean = true,
   val snapToGrid: Boolean = false,
+  val snapMode: SnapMode = SnapMode.OFF,
+  val snapIncrement: Float = 0.25f,
+  val transformSpace: TransformSpace = TransformSpace.GLOBAL,
+  val viewportProjection: ViewportProjectionMode = ViewportProjectionMode.PERSPECTIVE,
+  val interfaceMode: InterfaceMode = InterfaceMode.AUTO,
+  val autoRotateLandscapeInDesktop: Boolean = false,
   val autoFrameImports: Boolean = true,
   val shadingMode: ShadingMode = ShadingMode.MATERIAL,
   val ambientStrength: Float = 0.42f,
@@ -495,6 +558,8 @@ data class ViewportSettings(
   val exposure: Float = 1.0f,
   val antiAliasing: Boolean = true,
   val dofPreview: Boolean = true,
+  val qualityPreset: com.example.engine.device.QualityPreset = com.example.engine.device.QualityPreset.AUTO,
+  val adaptivePerformanceEnabled: Boolean = true,
 )
 
 data class OrbitCameraState(

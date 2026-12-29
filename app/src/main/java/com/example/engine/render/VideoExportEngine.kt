@@ -477,36 +477,17 @@ object VideoExportEngine {
    * using zero-permission Scoped Storage (MediaStore) on Android 10+.
    */
   fun saveExportToDeviceStorage(context: Context, result: ExportResult): Result<String> {
-    return try {
-      val fileName = result.file.name
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val isVideo = result.format == ExportFormat.MP4_H264
-        val collection = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        val relPath = if (isVideo) "${Environment.DIRECTORY_MOVIES}/POLYFORGE 3D" else "${Environment.DIRECTORY_DOWNLOADS}/POLYFORGE 3D"
-        val values = ContentValues().apply {
-          put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-          put(MediaStore.MediaColumns.MIME_TYPE, result.mimeType)
-          put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-          put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val uri = context.contentResolver.insert(collection, values)
-          ?: return Result.failure(IllegalStateException("Could not create storage entry"))
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-          FileInputStream(result.file).use { input -> input.copyTo(out) }
-        }
-        values.clear()
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-        context.contentResolver.update(uri, values, null, null)
-        Result.success("Saved to $relPath/$fileName")
-      } else {
-        val root = if (result.format == ExportFormat.MP4_H264) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_DOWNLOADS
-        val dir = File(Environment.getExternalStoragePublicDirectory(root), "POLYFORGE 3D").apply { mkdirs() }
-        val dst = File(dir, fileName)
-        result.file.copyTo(dst, overwrite = true)
-        Result.success("Saved to ${dst.absolutePath}")
-      }
-    } catch (t: Throwable) {
-      Result.failure(t)
+    return if (result.format == ExportFormat.MP4_H264) {
+      GalleryMediaSaver.saveVideoToGallery(context, result.file, result.file.name)
+        .map { it.displayLocation }
+    } else {
+      GalleryMediaSaver.saveArchiveToDownloads(
+        context = context,
+        sourceFile = result.file,
+        mimeType = result.mimeType,
+        expectedExt = "zip",
+        displayName = result.file.name,
+      ).map { it.displayLocation }
     }
   }
 }

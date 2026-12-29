@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Base64
 import com.example.BuildConfig
+import com.example.engine.aiconnect.AiConnectVault
 import com.example.engine.assets.AssetLibraryEngine
 import com.example.engine.gltf.GltfImportResult
 import com.example.engine.gltf.GltfLoader
@@ -23,11 +24,15 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
 
 enum class Ai3DMode(val label: String) {
   TEXT_TO_3D("Text to 3D"),
@@ -49,6 +54,31 @@ enum class Ai3DStyle(val apiValue: String, val label: String) {
 enum class Ai3DProvider(val label: String) {
   CUSTOM_PROXY("Secure Proxy Backend"),
   MESHY_V2("Meshy Cloud API"),
+}
+
+enum class Ai3DConfigState(val label: String) {
+  NOT_CONFIGURED("Not Configured"),
+  INVALID_URL("Invalid Endpoint URL"),
+  CONFIGURED_UNTESTED("Configured • Untested"),
+  CONNECTED("Connected"),
+  AUTH_FAILED("Authentication Failed"),
+  OFFLINE("No Internet"),
+  CONNECTION_FAILED("Connection Failed"),
+}
+
+data class Ai3DServiceConfig(
+  val preferredProvider: Ai3DProvider = Ai3DProvider.CUSTOM_PROXY,
+  val backendProxyUrl: String = "",
+  val hasStoredProxyToken: Boolean = false,
+  val hasStoredMeshyKey: Boolean = false,
+  val hasBuildConfigMeshyKey: Boolean = false,
+  val maskedProxyToken: String = "",
+  val maskedMeshyKey: String = "",
+  val configState: Ai3DConfigState = Ai3DConfigState.NOT_CONFIGURED,
+  val statusMessage: String = "No cloud 3D service configured yet. Open Service Settings to enter an HTTPS proxy URL or API key.",
+) {
+  val hasAnyProviderConfigured: Boolean
+    get() = configState != Ai3DConfigState.NOT_CONFIGURED && configState != Ai3DConfigState.INVALID_URL
 }
 
 enum class Ai3DJobState {
@@ -94,27 +124,32 @@ data class Ai3DJobStatus(
 /**
  * Real cloud AI 3D generation client.
  * - Never generates fake 3D models or placeholder previews.
- * - Supports a secure HTTPS proxy backend (holding API keys server-side) OR Meshy API v2
- *   configured via AI Studio Secrets (BuildConfig.MESHY_API_KEY).
- * - Validates HTTPS URLs strictly, checks network connectivity, caps download size at 50 MB,
- *   and supports real job polling & cancellation.
+ * - Stores user-entered API keys & proxy tokens encrypted with hardware-backed Android Keystore
+ *   AES-256-GCM via AiConnectVault (never plaintext on disk, never logged).
+ * - Also honors BuildConfig.AI_3D_BACKEND_URL / BuildConfig.MESHY_API_KEY when set via Secrets.
+ * - Clearly distinguishes NOT_CONFIGURED, INVALID_URL, OFFLINE, AUTH_FAILED, and CONNECTION_FAILED.
  */
 object Ai3DGeneratorEngine {
   private const val MAX_MODEL_BYTES = 50 * 1024 * 1024L
   private const val MESHY_BASE = "https://api.meshy.ai/openapi"
+  private const val CONFIG_FILE = "ai3d_service_config.json"
+  private const val VAULT_PROXY_TOKEN_ID = "__ai3d_proxy_token__"
+  private const val VAULT_MESHY_KEY_ID = "__ai3d_meshy_key__"
   private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
   private val client = OkHttpClient.Builder()
-    .connectTimeout(25, TimeUnit.SECONDS)
+    .connectTimeout(20, TimeUnit.SECONDS)
     .readTimeout(60, TimeUnit.SECONDS)
     .writeTimeout(40, TimeUnit.SECONDS)
     .build()
+
+  private fun configFile(context: Context): File = File(context.filesDir, CONFIG_FILE)
 
   fun configuredBackendUrl(overrideUrl: String): String {
     val trimmed = overrideUrl.trim().trimEnd('/')
     if (trimmed.isNotEmpty()) return trimmed
     val fromEnv = runCatching { BuildConfig.AI_3D_BACKEND_URL.trim().trimEnd('/') }.getOrDefault("")
-    return if (fromEnv.startsWith("YOUR_") || fromEnv.startsWith("MY_")) "" else fromEnv
+    return if (fromEnv.startsWith("YOUR_") || fromEnv.startsWith("MY_") || fromEnv.isBlank()) "" else fromEnv
   }
 
   fun hasConfiguredMeshyKey(): Boolean {
@@ -122,11 +157,206 @@ object Ai3DGeneratorEngine {
     return key.isNotBlank() && !key.startsWith("MY_") && !key.contains("YOUR_")
   }
 
+  /** Backwards-compatible static check (BuildConfig + optional proxy URL). */
   fun activeProvider(overrideProxyUrl: String): Ai3DProvider? {
     val proxy = configuredBackendUrl(overrideProxyUrl)
     if (proxy.isNotEmpty() && validateHttpsUrl(proxy) == null) return Ai3DProvider.CUSTOM_PROXY
     if (hasConfiguredMeshyKey()) return Ai3DProvider.MESHY_V2
     return null
+  }
+
+  /** Loads persisted non-secret config + encrypted vault presence flags (never returns raw secrets to UI). */
+  fun loadConfig(context: Context): Ai3DServiceConfig {
+    val meta = runCatching {
+      val f = configFile(context)
+      if (f.exists()) JSONObject(f.readText(Charsets.UTF_8)) else null
+    }.getOrNull()
+
+    val preferred = runCatching {
+      Ai3DProvider.valueOf(meta?.optString("preferredProvider").orEmpty())
+    }.getOrDefault(Ai3DProvider.CUSTOM_PROXY)
+    val savedUrl = meta?.optString("backendProxyUrl").orEmpty().trim().trimEnd('/')
+    val effectiveUrl = configuredBackendUrl(savedUrl)
+
+    val proxyToken = AiConnectVault.getApiKey(context, VAULT_PROXY_TOKEN_ID)
+    val meshyKey = AiConnectVault.getApiKey(context, VAULT_MESHY_KEY_ID)
+    val buildMeshy = hasConfiguredMeshyKey()
+
+    return evaluateConfig(
+      preferredProvider = preferred,
+      backendProxyUrl = effectiveUrl,
+      hasStoredProxyToken = proxyToken.isNotBlank(),
+      hasStoredMeshyKey = meshyKey.isNotBlank(),
+      hasBuildConfigMeshyKey = buildMeshy,
+      maskedProxyToken = AiConnectVault.maskApiKey(proxyToken),
+      maskedMeshyKey = AiConnectVault.maskApiKey(meshyKey),
+    )
+  }
+
+  /** Persists non-secret config to JSON and sensitive credentials strictly to Android Keystore vault. */
+  fun saveConfig(
+    context: Context,
+    preferredProvider: Ai3DProvider,
+    proxyUrl: String,
+    newProxyToken: String?,
+    newMeshyKey: String?,
+  ): Ai3DServiceConfig {
+    val cleanUrl = proxyUrl.trim().trimEnd('/')
+    val meta = JSONObject().apply {
+      put("preferredProvider", preferredProvider.name)
+      put("backendProxyUrl", cleanUrl)
+    }
+    runCatching {
+      val target = configFile(context)
+      val tmp = File(context.filesDir, "$CONFIG_FILE.tmp")
+      tmp.writeText(meta.toString(), Charsets.UTF_8)
+      if (!tmp.renameTo(target)) {
+        tmp.copyTo(target, overwrite = true)
+        tmp.delete()
+      }
+    }
+    if (!newProxyToken.isNullOrBlank()) {
+      AiConnectVault.storeCredentials(context, VAULT_PROXY_TOKEN_ID, newProxyToken.trim(), emptyMap())
+    }
+    if (!newMeshyKey.isNullOrBlank()) {
+      AiConnectVault.storeCredentials(context, VAULT_MESHY_KEY_ID, newMeshyKey.trim(), emptyMap())
+    }
+    return loadConfig(context)
+  }
+
+  fun clearConfig(context: Context): Ai3DServiceConfig {
+    runCatching { configFile(context).delete() }
+    AiConnectVault.deleteCredentials(context, VAULT_PROXY_TOKEN_ID)
+    AiConnectVault.deleteCredentials(context, VAULT_MESHY_KEY_ID)
+    return loadConfig(context)
+  }
+
+  /** Evaluates configuration completeness without hitting the network. */
+  fun evaluateConfig(
+    preferredProvider: Ai3DProvider,
+    backendProxyUrl: String,
+    hasStoredProxyToken: Boolean,
+    hasStoredMeshyKey: Boolean,
+    hasBuildConfigMeshyKey: Boolean,
+    maskedProxyToken: String = "",
+    maskedMeshyKey: String = "",
+  ): Ai3DServiceConfig {
+    val cleanUrl = backendProxyUrl.trim().trimEnd('/')
+    val urlError = if (cleanUrl.isNotEmpty()) validateHttpsUrl(cleanUrl) else null
+    val hasMeshy = hasStoredMeshyKey || hasBuildConfigMeshyKey
+
+    val (state, msg) = when {
+      preferredProvider == Ai3DProvider.CUSTOM_PROXY && cleanUrl.isNotEmpty() && urlError != null ->
+        Ai3DConfigState.INVALID_URL to "Proxy URL rejected: $urlError"
+      preferredProvider == Ai3DProvider.CUSTOM_PROXY && cleanUrl.isNotEmpty() ->
+        Ai3DConfigState.CONFIGURED_UNTESTED to "HTTPS proxy URL saved. Tap Test Connection to verify reachability."
+      preferredProvider == Ai3DProvider.MESHY_V2 && hasMeshy ->
+        Ai3DConfigState.CONFIGURED_UNTESTED to "Meshy API key configured securely. Tap Test Connection to verify."
+      cleanUrl.isNotEmpty() && urlError != null ->
+        Ai3DConfigState.INVALID_URL to "Proxy URL rejected: $urlError"
+      cleanUrl.isNotEmpty() ->
+        Ai3DConfigState.CONFIGURED_UNTESTED to "HTTPS proxy URL saved. Tap Test Connection to verify reachability."
+      hasMeshy ->
+        Ai3DConfigState.CONFIGURED_UNTESTED to "Meshy API key configured securely. Tap Test Connection to verify."
+      else ->
+        Ai3DConfigState.NOT_CONFIGURED to "No cloud 3D service configured yet. Enter a secure HTTPS backend proxy URL (recommended) or a Meshy API key below."
+    }
+
+    return Ai3DServiceConfig(
+      preferredProvider = preferredProvider,
+      backendProxyUrl = cleanUrl,
+      hasStoredProxyToken = hasStoredProxyToken,
+      hasStoredMeshyKey = hasStoredMeshyKey,
+      hasBuildConfigMeshyKey = hasBuildConfigMeshyKey,
+      maskedProxyToken = maskedProxyToken,
+      maskedMeshyKey = maskedMeshyKey,
+      configState = state,
+      statusMessage = msg,
+    )
+  }
+
+  private fun resolveMeshyKey(context: Context): String {
+    val vaultKey = AiConnectVault.getApiKey(context, VAULT_MESHY_KEY_ID).trim()
+    if (vaultKey.isNotEmpty()) return vaultKey
+    return if (hasConfiguredMeshyKey()) BuildConfig.MESHY_API_KEY.trim() else ""
+  }
+
+  private fun resolveProxyToken(context: Context): String =
+    AiConnectVault.getApiKey(context, VAULT_PROXY_TOKEN_ID).trim()
+
+  private fun resolveEffectiveProvider(context: Context, overrideProxyUrl: String): Triple<Ai3DProvider, String, String>? {
+    val saved = loadConfig(context)
+    val proxy = configuredBackendUrl(overrideProxyUrl.ifBlank { saved.backendProxyUrl })
+    val proxyValid = proxy.isNotEmpty() && validateHttpsUrl(proxy) == null
+    val meshyKey = resolveMeshyKey(context)
+    val proxyToken = resolveProxyToken(context)
+
+    return when {
+      saved.preferredProvider == Ai3DProvider.CUSTOM_PROXY && proxyValid ->
+        Triple(Ai3DProvider.CUSTOM_PROXY, proxy, proxyToken)
+      saved.preferredProvider == Ai3DProvider.MESHY_V2 && meshyKey.isNotEmpty() ->
+        Triple(Ai3DProvider.MESHY_V2, "", meshyKey)
+      proxyValid ->
+        Triple(Ai3DProvider.CUSTOM_PROXY, proxy, proxyToken)
+      meshyKey.isNotEmpty() ->
+        Triple(Ai3DProvider.MESHY_V2, "", meshyKey)
+      else -> null
+    }
+  }
+
+  /**
+   * Performs a real HTTPS connectivity & auth probe against the configured provider.
+   * Never reports Connected unless the remote server actually responds successfully.
+   */
+  suspend fun testConnection(context: Context, config: Ai3DServiceConfig): Pair<Ai3DConfigState, String> = withContext(Dispatchers.IO) {
+    if (config.configState == Ai3DConfigState.NOT_CONFIGURED) {
+      return@withContext Ai3DConfigState.NOT_CONFIGURED to "No cloud 3D service configured. Enter an HTTPS proxy URL or Meshy API key first."
+    }
+    if (config.configState == Ai3DConfigState.INVALID_URL) {
+      return@withContext Ai3DConfigState.INVALID_URL to config.statusMessage
+    }
+    if (!isNetworkAvailable(context)) {
+      return@withContext Ai3DConfigState.OFFLINE to "No active internet connection. Connect to Wi-Fi or mobile data and try again."
+    }
+
+    val resolved = resolveEffectiveProvider(context, config.backendProxyUrl)
+      ?: return@withContext Ai3DConfigState.NOT_CONFIGURED to "No valid cloud 3D provider credentials are saved."
+
+    val (provider, proxyBase, secret) = resolved
+    val secretsToRedact = listOfNotNull(secret.takeIf { it.isNotBlank() })
+
+    return@withContext try {
+      val reqBuilder = if (provider == Ai3DProvider.CUSTOM_PROXY) {
+        val urlErr = validateHttpsUrl(proxyBase)
+        if (urlErr != null) return@withContext Ai3DConfigState.INVALID_URL to "Proxy URL rejected: $urlErr"
+        Request.Builder().url("$proxyBase/health").get().also {
+          if (secret.isNotBlank()) it.addHeader("Authorization", "Bearer $secret")
+        }
+      } else {
+        Request.Builder()
+          .url("$MESHY_BASE/v2/text-to-3d?page_size=1")
+          .addHeader("Authorization", "Bearer $secret")
+          .get()
+      }
+
+      client.newCall(reqBuilder.build()).execute().use { resp ->
+        when (resp.code) {
+          in 200..299 -> Ai3DConfigState.CONNECTED to "Connected to ${provider.label} (HTTP ${resp.code})."
+          401, 403 -> Ai3DConfigState.AUTH_FAILED to "${provider.label} rejected credentials (HTTP ${resp.code}). Check your API key or auth token."
+          404 -> Ai3DConfigState.CONNECTION_FAILED to "${provider.label} reached, but health endpoint returned HTTP 404. Verify your base proxy URL."
+          else -> Ai3DConfigState.CONNECTION_FAILED to "${provider.label} returned HTTP ${resp.code}."
+        }
+      }
+    } catch (e: UnknownHostException) {
+      Ai3DConfigState.CONNECTION_FAILED to "Host could not be resolved. Verify the endpoint URL and DNS."
+    } catch (e: SocketTimeoutException) {
+      Ai3DConfigState.CONNECTION_FAILED to "Connection timed out waiting for ${provider.label}."
+    } catch (e: SSLException) {
+      Ai3DConfigState.CONNECTION_FAILED to "TLS/SSL verification failed: ${AiConnectVault.redactSecrets(e.message ?: "invalid certificate", secretsToRedact)}"
+    } catch (t: Throwable) {
+      val msg = AiConnectVault.redactSecrets(t.message ?: "network error", secretsToRedact)
+      Ai3DConfigState.CONNECTION_FAILED to "Could not reach ${provider.label}: $msg"
+    }
   }
 
   fun isNetworkAvailable(context: Context): Boolean {
@@ -169,6 +399,7 @@ object Ai3DGeneratorEngine {
     activeCall: AtomicReference<Call?>,
     onStatus: (Ai3DJobStatus) -> Unit,
   ): Result<Ai3DGeneratedAsset> = withContext(Dispatchers.IO) {
+    val secretsToRedact = mutableListOf<String>()
     runCatching {
       if (request.mode == Ai3DMode.TEXT_TO_3D && request.prompt.trim().length < 3) {
         error("Enter a descriptive 3D prompt (at least 3 characters).")
@@ -180,8 +411,10 @@ object Ai3DGeneratorEngine {
         error("No active internet connection. Cloud 3D generation requires network access.")
       }
 
-      val provider = activeProvider(request.backendProxyUrl)
-        ?: error("No cloud 3D service configured. Provide a secure HTTPS proxy URL or set MESHY_API_KEY in AI Studio Secrets.")
+      val resolved = resolveEffectiveProvider(context, request.backendProxyUrl)
+        ?: error("No cloud 3D service configured. Open Service Settings to enter an HTTPS proxy URL or Meshy API key.")
+      val (provider, proxyBase, secret) = resolved
+      if (secret.isNotBlank()) secretsToRedact.add(secret)
 
       val imageDataUri = if (request.mode == Ai3DMode.IMAGE_TO_3D && request.imageUri != null) {
         encodeImageToDataUri(context, request.imageUri) ?: error("Unable to read selected reference image.")
@@ -189,40 +422,37 @@ object Ai3DGeneratorEngine {
 
       onStatus(Ai3DJobStatus(Ai3DJobState.SUBMITTING, progressPercent = 5, message = "Submitting job to ${provider.label}…"))
 
-      val jobId: String
-      val proxyBase = configuredBackendUrl(request.backendProxyUrl)
-      if (provider == Ai3DProvider.CUSTOM_PROXY) {
-        validateHttpsUrl(proxyBase)?.let { error(it) }
-        jobId = submitProxyJob(proxyBase, request, imageDataUri, activeCall)
+      val jobId: String = if (provider == Ai3DProvider.CUSTOM_PROXY) {
+        validateHttpsUrl(proxyBase)?.let { error("Proxy URL rejected: $it") }
+        submitProxyJob(proxyBase, secret, request, imageDataUri, activeCall)
       } else {
-        jobId = submitMeshyJob(BuildConfig.MESHY_API_KEY.trim(), request, imageDataUri, activeCall)
+        submitMeshyJob(secret, request, imageDataUri, activeCall)
       }
 
       if (cancelled.get()) {
-        cancelRemoteJob(provider, proxyBase, jobId)
+        cancelRemoteJob(provider, proxyBase, secret, jobId)
         throw CancellationException("Generation cancelled")
       }
 
       onStatus(Ai3DJobStatus(Ai3DJobState.QUEUED, jobId = jobId, progressPercent = 12, message = "Job queued ($jobId)…"))
 
-      // Poll job status until SUCCEEDED / FAILED / CANCELLED
       var modelUrl: String? = null
       var pollAttempts = 0
       while (pollAttempts++ < 180) {
         if (cancelled.get()) {
-          cancelRemoteJob(provider, proxyBase, jobId)
+          cancelRemoteJob(provider, proxyBase, secret, jobId)
           throw CancellationException("Generation cancelled")
         }
         delay(2500L)
         if (cancelled.get()) {
-          cancelRemoteJob(provider, proxyBase, jobId)
+          cancelRemoteJob(provider, proxyBase, secret, jobId)
           throw CancellationException("Generation cancelled")
         }
 
         val poll = if (provider == Ai3DProvider.CUSTOM_PROXY) {
-          pollProxyJob(proxyBase, jobId, activeCall)
+          pollProxyJob(proxyBase, secret, jobId, activeCall)
         } else {
-          pollMeshyJob(BuildConfig.MESHY_API_KEY.trim(), request.mode, jobId, request.format, activeCall)
+          pollMeshyJob(secret, request.mode, jobId, request.format, activeCall)
         }
 
         when (poll.state) {
@@ -283,6 +513,10 @@ object Ai3DGeneratorEngine {
         importResult = ok,
         previewThumbnail = thumb,
       )
+    }.recoverCatching { err ->
+      if (err is CancellationException) throw err
+      val safeMsg = AiConnectVault.redactSecrets(err.message ?: "Generation failed", secretsToRedact)
+      throw IllegalStateException(safeMsg, err)
     }
   }
 
@@ -290,6 +524,7 @@ object Ai3DGeneratorEngine {
 
   private fun submitProxyJob(
     baseUrl: String,
+    proxyToken: String,
     req: Ai3DGenerationRequest,
     imageDataUri: String?,
     activeCall: AtomicReference<Call?>,
@@ -305,20 +540,28 @@ object Ai3DGeneratorEngine {
     }
     val httpReq = Request.Builder()
       .url("$baseUrl/generate")
+      .apply { if (proxyToken.isNotBlank()) addHeader("Authorization", "Bearer $proxyToken") }
       .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
       .build()
     val call = client.newCall(httpReq)
     activeCall.set(call)
     call.execute().use { resp ->
       val text = resp.body?.string().orEmpty()
-      if (!resp.isSuccessful) error("Backend returned HTTP ${resp.code}: ${text.take(180)}")
+      if (!resp.isSuccessful) {
+        if (resp.code == 401 || resp.code == 403) error("Proxy rejected authentication (HTTP ${resp.code}). Check your auth token.")
+        error("Backend returned HTTP ${resp.code}: ${text.take(180)}")
+      }
       val json = JSONObject(text)
       return json.optString("jobId").ifBlank { json.optString("id") }.ifBlank { error("Backend did not return a jobId.") }
     }
   }
 
-  private fun pollProxyJob(baseUrl: String, jobId: String, activeCall: AtomicReference<Call?>): PollResult {
-    val httpReq = Request.Builder().url("$baseUrl/jobs/${Uri.encode(jobId)}").get().build()
+  private fun pollProxyJob(baseUrl: String, proxyToken: String, jobId: String, activeCall: AtomicReference<Call?>): PollResult {
+    val httpReq = Request.Builder()
+      .url("$baseUrl/jobs/${Uri.encode(jobId)}")
+      .apply { if (proxyToken.isNotBlank()) addHeader("Authorization", "Bearer $proxyToken") }
+      .get()
+      .build()
     val call = client.newCall(httpReq)
     activeCall.set(call)
     call.execute().use { resp ->
@@ -374,7 +617,10 @@ object Ai3DGeneratorEngine {
     activeCall.set(call)
     call.execute().use { resp ->
       val text = resp.body?.string().orEmpty()
-      if (!resp.isSuccessful) error("Meshy API returned HTTP ${resp.code}: ${text.take(180)}")
+      if (!resp.isSuccessful) {
+        if (resp.code == 401 || resp.code == 403) error("Meshy API rejected your API key (HTTP ${resp.code}).")
+        error("Meshy API returned HTTP ${resp.code}: ${text.take(180)}")
+      }
       val json = JSONObject(text)
       return json.optString("result").ifBlank { error("Meshy API did not return a task ID.") }
     }
@@ -421,10 +667,14 @@ object Ai3DGeneratorEngine {
     }
   }
 
-  private fun cancelRemoteJob(provider: Ai3DProvider, proxyBase: String, jobId: String) {
+  private fun cancelRemoteJob(provider: Ai3DProvider, proxyBase: String, proxyToken: String, jobId: String) {
     if (provider != Ai3DProvider.CUSTOM_PROXY || proxyBase.isBlank()) return
     runCatching {
-      val req = Request.Builder().url("$proxyBase/jobs/${Uri.encode(jobId)}").delete().build()
+      val req = Request.Builder()
+        .url("$proxyBase/jobs/${Uri.encode(jobId)}")
+        .apply { if (proxyToken.isNotBlank()) addHeader("Authorization", "Bearer $proxyToken") }
+        .delete()
+        .build()
       client.newCall(req).execute().close()
     }
   }

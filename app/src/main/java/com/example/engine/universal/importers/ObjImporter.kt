@@ -48,8 +48,9 @@ object ObjImporter {
     fun ensureBucket(): MeshBucket {
       val key = "${currentObjName}::${currentMat ?: ""}"
       return buckets.getOrPut(key) {
-        val label = if (currentMat != null && currentObjName == "Mesh") currentMat!! else currentObjName
-        MeshBucket(label, currentMat)
+        val matName = currentMat
+        val label = if (matName != null && currentObjName == "Mesh") matName else currentObjName
+        MeshBucket(label, matName)
       }.also { activeBucket = it }
     }
 

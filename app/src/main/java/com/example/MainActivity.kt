@@ -22,6 +22,7 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     CrashLogger.install(applicationContext)
+    com.example.engine.device.DeviceCapabilityEngine.startThermalMonitoring(applicationContext)
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -40,5 +41,25 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+
+  override fun onDestroy() {
+    com.example.engine.device.DeviceCapabilityEngine.stopThermalMonitoring()
+    super.onDestroy()
+  }
+
+  @Suppress("DEPRECATION")
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    val critical = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+      level == android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+    com.example.engine.device.AdaptivePerformanceEngine.onMemoryPressure(critical)
+    com.example.engine.diagnostics.MemoryPressureMonitor.dispatch(critical)
+  }
+
+  override fun onLowMemory() {
+    super.onLowMemory()
+    com.example.engine.device.AdaptivePerformanceEngine.onMemoryPressure(true)
+    com.example.engine.diagnostics.MemoryPressureMonitor.dispatch(critical = true)
   }
 }

@@ -23,7 +23,9 @@ import com.example.engine.scene.OrbitCameraState
 import com.example.engine.scene.SceneData
 import com.example.engine.scene.SelectionMode
 import com.example.engine.scene.ShadingMode
+import com.example.engine.scene.SnapMode
 import com.example.engine.scene.TransformTool
+import com.example.engine.scene.ViewportProjectionMode
 import com.example.engine.scene.ViewportSettings
 import com.example.engine.vfx.VfxRenderBuffer
 import java.nio.ByteBuffer
@@ -85,6 +87,15 @@ class ViewportRenderer(
   @Volatile var viewportWidth = 1
   @Volatile var viewportHeight = 1
   @Volatile var maxTextureSize = 2048
+
+  // Universal Adaptive Performance limits (never mutate user scene geometry)
+  @Volatile var adaptiveRenderScale: Float = 1.0f
+  @Volatile var adaptiveTargetFrameNs: Long = 16_666_666L
+  @Volatile var adaptiveMaxTextureRes: Int = 2048
+  @Volatile var adaptiveAoAllowed: Boolean = true
+  @Volatile var adaptiveShadowsAllowed: Boolean = true
+  @Volatile var adaptiveShadowCap: com.example.engine.scene.ShadowQuality = com.example.engine.scene.ShadowQuality.HIGH
+  @Volatile var adaptiveLodFactor: Float = 1.0f
 
   private var supportsUintIndices = false
 
@@ -238,10 +249,33 @@ class ViewportRenderer(
   private var linePosStagingBuf: FloatBuffer? = null
   private var lineColStagingBuf: FloatBuffer? = null
 
+  // Reusable per-frame collections & overlay scratch arrays (eliminates 60fps GC churn)
+  private class DrawEntry(
+    val world: FloatArray,
+    val prim: MeshPrimitive,
+    val objMaterialId: String?,
+    val isSel: Boolean,
+    val overridePos: FloatArray?,
+    val overrideNorm: FloatArray?,
+  )
+  private val frameWorldMatrices = HashMap<String, FloatArray>(32)
+  private val frameSelectedSubtree = HashSet<String>(16)
+  private val frameOpaqueDraws = ArrayList<DrawEntry>(32)
+  private val frameBlendDraws = ArrayList<DrawEntry>(16)
+  private var overlayPosScratch = FloatArray(0)
+  private var overlayColScratch = FloatArray(0)
+  private val pendingMemoryTrim = java.util.concurrent.atomic.AtomicBoolean(false)
+  private val trimCritical = java.util.concurrent.atomic.AtomicBoolean(false)
+
   // FPS tracking
   private var frameCount = 0
   private var lastFpsTimestamp = System.nanoTime()
   private var lastCameraNotify = 0L
+
+  fun requestMemoryTrim(critical: Boolean) {
+    if (critical) trimCritical.set(true)
+    pendingMemoryTrim.set(true)
+  }
 
   override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
     GLES20.glClearColor(0.08f, 0.09f, 0.11f, 1.0f)
@@ -255,6 +289,18 @@ class ViewportRenderer(
     val maxTex = IntArray(1)
     GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTex, 0)
     maxTextureSize = maxTex[0].coerceAtLeast(1024)
+
+    val glRendererStr = GLES20.glGetString(GLES20.GL_RENDERER) ?: "OpenGL ES GPU"
+    val glVendorStr = GLES20.glGetString(GLES20.GL_VENDOR) ?: "Unknown"
+    val glVersionStr = GLES20.glGetString(GLES20.GL_VERSION) ?: "OpenGL ES 2.0"
+    com.example.engine.device.DeviceCapabilityEngine.updateGpuInfo(
+      renderer = glRendererStr,
+      vendor = glVendorStr,
+      version = glVersionStr,
+      maxTextureSize = maxTextureSize,
+      supportsUintIndices = supportsUintIndices,
+      extensions = ext,
+    )
 
     if (shadowFallbackTex != 0) {
       GLES20.glDeleteTextures(1, intArrayOf(shadowFallbackTex), 0)
@@ -460,9 +506,13 @@ class ViewportRenderer(
       GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
       return
     }
+    if (pendingMemoryTrim.getAndSet(false)) {
+      performMemoryTrim(sceneData, critical = trimCritical.getAndSet(false))
+    }
     val currentScene = sceneData
     val currentSettings = settings
-    val worldMatrices = mutableMapOf<String, FloatArray>()
+    val worldMatrices = frameWorldMatrices
+    worldMatrices.clear()
     val aspect = targetW.toFloat() / targetH.coerceAtLeast(1).toFloat()
 
     // Determine active view/projection (Orbit vs Scene Camera Perspective/Orthographic)
@@ -495,7 +545,13 @@ class ViewportRenderer(
       val near = (cam.distance * 0.02f).coerceIn(0.05f, 1.0f)
       val far = (cam.distance * 60f).coerceIn(120f, 5000f)
       Matrix.setLookAtM(viewMat, 0, eye.x, eye.y, eye.z, cam.target.x, cam.target.y, cam.target.z, 0f, 1f, 0f)
-      Matrix.perspectiveM(projMat, 0, cam.fovDeg, aspect, near, far)
+      if (currentSettings.viewportProjection == ViewportProjectionMode.ORTHOGRAPHIC) {
+        val halfH = (cam.distance * kotlin.math.tan(Math.toRadians((cam.fovDeg * 0.5f).toDouble())).toFloat()).coerceIn(0.3f, 180f)
+        val halfW = halfH * aspect
+        Matrix.orthoM(projMat, 0, -halfW, halfW, -halfH, halfH, -far * 0.5f, far)
+      } else {
+        Matrix.perspectiveM(projMat, 0, cam.fovDeg, aspect, near, far)
+      }
     }
 
     // Apply sub-pixel AA jitter when accumulating samples in offscreen high-quality render
@@ -560,27 +616,23 @@ class ViewportRenderer(
       }
     }
 
-    // Build draw lists with CPU skeletal skinning
-    data class DrawEntry(
-      val world: FloatArray,
-      val prim: MeshPrimitive,
-      val objMaterialId: String?,
-      val isSel: Boolean,
-      val overridePos: FloatArray?,
-      val overrideNorm: FloatArray?,
-    )
+    // Build draw lists with CPU skeletal skinning (reusing per-frame lists to avoid GC churn)
     val primarySel = selectedObjectId
     val allSelectedIds = if (selectedObjectIds.isNotEmpty()) selectedObjectIds else setOfNotNull(primarySel)
-    val selectedSubtree = HashSet<String>()
+    val selectedSubtree = frameSelectedSubtree
+    selectedSubtree.clear()
     if (includeOverlays) {
       for (id in allSelectedIds) selectedSubtree.addAll(currentScene.subtreeIds(id))
     }
 
-    val opaqueDrawList = mutableListOf<DrawEntry>()
-    val blendDrawList = mutableListOf<DrawEntry>()
+    val opaqueDrawList = frameOpaqueDraws
+    val blendDrawList = frameBlendDraws
+    opaqueDrawList.clear()
+    blendDrawList.clear()
     for (obj in currentScene.objects) {
       if (obj.type != ObjectType.MESH || obj.primitives.isEmpty()) continue
       if (!currentScene.isEffectivelyVisible(obj.id)) continue
+      if (!includeOverlays && obj.hideFromRender) continue
       val world = currentScene.worldMatrix(obj.id, worldMatrices)
       val worldInv = if (obj.skinId != null) Mat4.invert(world) else null
       val skin = obj.skinId?.let { currentScene.skins[it] }
@@ -603,9 +655,17 @@ class ViewportRenderer(
       }
     }
 
-    // 0. Optional Shadow Map Pass
-    val activeShadowActive = currentSettings.shadowsEnabled && currentSettings.shadingMode != ShadingMode.WIREFRAME && shadowCasterIdx >= 0
-    val desiredShadowSize = currentSettings.shadowQuality.mapSize.coerceAtMost(maxTextureSize)
+    // 0. Optional Shadow Map Pass (capped by adaptive performance/thermal profile)
+    val effectiveShadowQuality = if (currentSettings.shadowQuality.ordinal <= adaptiveShadowCap.ordinal) {
+      currentSettings.shadowQuality
+    } else {
+      adaptiveShadowCap
+    }
+    val activeShadowActive = currentSettings.shadowsEnabled &&
+      adaptiveShadowsAllowed &&
+      currentSettings.shadingMode != ShadingMode.WIREFRAME &&
+      shadowCasterIdx >= 0
+    val desiredShadowSize = effectiveShadowQuality.mapSize.coerceIn(256, maxTextureSize)
     var shadowMapTexToBind = shadowFallbackTex
     if (activeShadowActive && ensureShadowFbo(desiredShadowSize)) {
       val b3 = shadowCasterIdx * 3
@@ -668,9 +728,12 @@ class ViewportRenderer(
     val hdriRotRad = Math.toRadians(currentSettings.hdriRotationDeg.toDouble()).toFloat()
     drawBackdrop(hdri.skyZenith, hdri.horizon, hdri.ground, hdri.sunTint, currentSettings.hdriStrength, hdriRotRad, currentSettings.exposure)
 
-    // 2. Floor grid & axes (only in interactive viewport)
-    if (includeOverlays && (currentSettings.showGrid || currentSettings.showAxes)) {
+    // 2. Floor plane frame, grid & axes (only in interactive viewport)
+    if (includeOverlays && (currentSettings.showGrid || currentSettings.showAxes || currentSettings.showFloor)) {
       drawGridAndAxes(currentSettings.showGrid, currentSettings.showAxes)
+      if (currentSettings.showFloor) {
+        drawFloorBoundary()
+      }
     }
 
     // 3. PBR Meshes
@@ -699,9 +762,9 @@ class ViewportRenderer(
       GLES20.glUniform1i(mShadowMapLoc, 2)
       GLES20.glUniform1f(mShadowMapSizeLoc, allocatedShadowSize.coerceAtLeast(512).toFloat())
       GLES20.glUniform1f(mShadowBiasLoc, shadowBias)
-      GLES20.glUniform1f(mShadowPcfRadiusLoc, currentSettings.shadowQuality.pcfRadius * shadowSoftness)
+      GLES20.glUniform1f(mShadowPcfRadiusLoc, effectiveShadowQuality.pcfRadius * shadowSoftness)
 
-      GLES20.glUniform1f(mAoEnabledLoc, if (currentSettings.aoEnabled) 1f else 0f)
+      GLES20.glUniform1f(mAoEnabledLoc, if (currentSettings.aoEnabled && adaptiveAoAllowed) 1f else 0f)
       GLES20.glUniform1f(mAoStrengthLoc, currentSettings.aoStrength)
       GLES20.glUniform1f(mExposureLoc, currentSettings.exposure)
       GLES20.glUniform1f(mSolidModeLoc, if (currentSettings.shadingMode == ShadingMode.SOLID) 1f else 0f)
@@ -752,11 +815,12 @@ class ViewportRenderer(
         )
         GLES20.glUniform1f(mUnlitLoc, if (mat.unlit) 1f else 0f)
         GLES20.glUniform1f(mAlphaCutoffLoc, if (mat.alphaMode == AlphaMode.MASK) mat.alphaCutoff else 0f)
-        GLES20.glUniform1f(mSelectedLoc, if (includeOverlays && entry.isSel && selectionMode == SelectionMode.OBJECT) 1f else 0f)
+        GLES20.glUniform1f(mSelectedLoc, if (includeOverlays && currentSettings.showSelectionOutline && entry.isSel && selectionMode == SelectionMode.OBJECT) 1f else 0f)
 
+        val useTextures = currentSettings.shadingMode == ShadingMode.MATERIAL || currentSettings.shadingMode == ShadingMode.RENDERED
         val baseTexAsset = mat.baseColorTextureId?.let { currentScene.textures[it] }
         val baseGlTex = baseTexAsset?.let { getOrUploadTexture(it.id, it.bitmap, it.version) }
-        if (baseGlTex != null && currentSettings.shadingMode == ShadingMode.MATERIAL) {
+        if (baseGlTex != null && useTextures) {
           GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
           GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, baseGlTex)
           GLES20.glUniform1i(mBaseTexLoc, 0)
@@ -767,7 +831,7 @@ class ViewportRenderer(
 
         val normalTexAsset = mat.normalTextureId?.let { currentScene.textures[it] }
         val normalGlTex = normalTexAsset?.let { getOrUploadTexture(it.id, it.bitmap, it.version) }
-        if (normalGlTex != null && currentSettings.shadingMode == ShadingMode.MATERIAL) {
+        if (normalGlTex != null && useTextures) {
           GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
           GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, normalGlTex)
           GLES20.glUniform1i(mNormalMapLoc, 1)
@@ -801,10 +865,10 @@ class ViewportRenderer(
         }
 
         val drawWire = currentSettings.shadingMode == ShadingMode.WIREFRAME ||
-          (includeOverlays && (currentSettings.showWireframeOverlay || entry.isSel))
+          (includeOverlays && (currentSettings.showWireframeOverlay || (currentSettings.showSelectionOutline && entry.isSel)))
         if (drawWire) {
           GLES20.glUniform1f(mIsWireTintLoc, 1f)
-          if (includeOverlays && entry.isSel && currentSettings.shadingMode != ShadingMode.WIREFRAME) {
+          if (includeOverlays && currentSettings.showSelectionOutline && entry.isSel && currentSettings.shadingMode != ShadingMode.WIREFRAME) {
             GLES20.glUniform3f(mWireColorLoc, 0.96f, 0.49f, 0.20f)
             GLES20.glLineWidth(2.1f)
           } else if (currentSettings.shadingMode == ShadingMode.WIREFRAME) {
@@ -842,8 +906,19 @@ class ViewportRenderer(
     }
 
     if (includeOverlays) {
-      if (currentSettings.showHelpers) {
-        drawSceneHelpers(currentScene, worldMatrices, primarySel, sceneCamObj?.id)
+      if (currentSettings.showHelpers && (currentSettings.showCameraGuides || currentSettings.showLightGuides)) {
+        drawSceneHelpers(
+          currentScene,
+          worldMatrices,
+          primarySel,
+          sceneCamObj?.id,
+          showCameras = currentSettings.showCameraGuides,
+          showLights = currentSettings.showLightGuides,
+        )
+      }
+
+      if (currentSettings.showCursor3D) {
+        drawCursor3DOverlay(currentSettings.cursor3DPos)
       }
 
       brushPreviewWorldPos?.let { center ->
@@ -853,6 +928,15 @@ class ViewportRenderer(
       }
 
       val selObj = currentScene.findObject(primarySel)
+      if (selObj != null && currentSettings.showObjectOrigin) {
+        val origin = computeSelectionPivot(currentScene, selObj.id, worldMatrices)
+        drawObjectOriginOverlay(origin)
+      }
+      if (selObj != null && currentSettings.showMeasurements) {
+        val bounds = currentScene.worldBounds(selObj.id)
+        if (bounds.isValid) drawBoundsOverlay(bounds.min, bounds.max)
+      }
+
       if (selObj != null && selObj.type == ObjectType.MESH && selObj.primitives.isNotEmpty() && selectionMode != SelectionMode.OBJECT && !sculptModeEnabled && !weightPaintEnabled) {
         drawSubObjectOverlay(selObj.primitives.first(), currentScene.worldMatrix(selObj.id, worldMatrices))
       }
@@ -1058,7 +1142,9 @@ class ViewportRenderer(
         if (count > 0) {
           GLES20.glDisable(GLES20.GL_DEPTH_TEST)
           GLES20.glUniform1f(lPointSizeLoc, 15f)
-          val cols = FloatArray(count * 4)
+          val neededCol = count * 4
+          if (overlayColScratch.size < neededCol) overlayColScratch = FloatArray(neededCol)
+          val cols = overlayColScratch
           for (i in 0 until count) {
             val sel = i in selectedVertices
             val c4 = i * 4
@@ -1067,8 +1153,8 @@ class ViewportRenderer(
             cols[c4 + 2] = if (sel) 0.14f else 1.0f
             cols[c4 + 3] = if (sel) 1.0f else 0.78f
           }
-          GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStaging(prim.positions))
-          GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStaging(cols))
+          GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, writeLinePosStagingSlice(prim.positions, count * 3))
+          GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, writeLineColStagingSlice(cols, neededCol))
           GLES20.glDrawArrays(GLES20.GL_POINTS, 0, count)
           GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         }
@@ -1078,8 +1164,12 @@ class ViewportRenderer(
         val edges = getCachedEdges(prim)
         if (edges.isNotEmpty()) {
           GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-          val posArr = FloatArray(edges.size * 6)
-          val colArr = FloatArray(edges.size * 8)
+          val needPos = edges.size * 6
+          val needCol = edges.size * 8
+          if (overlayPosScratch.size < needPos) overlayPosScratch = FloatArray(needPos)
+          if (overlayColScratch.size < needCol) overlayColScratch = FloatArray(needCol)
+          val posArr = overlayPosScratch
+          val colArr = overlayColScratch
           var pCur = 0
           var cCur = 0
           val positions = prim.positions
@@ -1118,8 +1208,12 @@ class ViewportRenderer(
         val selFaces = selectedFaces
         if (selFaces.isNotEmpty()) {
           val maxVerts = selFaces.size * 3
-          val posArr = FloatArray(maxVerts * 3)
-          val colArr = FloatArray(maxVerts * 4)
+          val needPos = maxVerts * 3
+          val needCol = maxVerts * 4
+          if (overlayPosScratch.size < needPos) overlayPosScratch = FloatArray(needPos)
+          if (overlayColScratch.size < needCol) overlayColScratch = FloatArray(needCol)
+          val posArr = overlayPosScratch
+          val colArr = overlayColScratch
           var pCur = 0
           var cCur = 0
           val positions = prim.positions
@@ -1279,11 +1373,93 @@ class ViewportRenderer(
     GLES20.glDisable(GLES20.GL_BLEND)
   }
 
+  private fun drawFloorBoundary() {
+    val s = 6f
+    val pos = floatArrayOf(
+      -s, 0.002f, -s, s, 0.002f, -s,
+      s, 0.002f, -s, s, 0.002f, s,
+      s, 0.002f, s, -s, 0.002f, s,
+      -s, 0.002f, s, -s, 0.002f, -s,
+    )
+    val col = FloatArray(8 * 4) { idx ->
+      when (idx % 4) { 0 -> 0.42f; 1 -> 0.46f; 2 -> 0.54f; else -> 0.55f }
+    }
+    drawOverlayLines(pos, col, 8, 1.8f)
+  }
+
+  private fun drawCursor3DOverlay(c: Vec3) {
+    val r = 0.28f
+    val pos = floatArrayOf(
+      c.x - r, c.y, c.z, c.x + r, c.y, c.z,
+      c.x, c.y - r, c.z, c.x, c.y + r, c.z,
+      c.x, c.y, c.z - r, c.x, c.y, c.z + r,
+    )
+    val col = floatArrayOf(
+      1f, 0.26f, 0.26f, 0.95f, 1f, 0.26f, 0.26f, 0.95f,
+      1f, 1f, 1f, 0.95f, 1f, 1f, 1f, 0.95f,
+      0.26f, 0.65f, 1f, 0.95f, 0.26f, 0.65f, 1f, 0.95f,
+    )
+    drawOverlayLines(pos, col, 6, 2.2f)
+  }
+
+  private fun drawObjectOriginOverlay(o: Vec3) {
+    val r = 0.14f
+    val pos = floatArrayOf(
+      o.x - r, o.y, o.z, o.x + r, o.y, o.z,
+      o.x, o.y - r, o.z, o.x, o.y + r, o.z,
+      o.x, o.y, o.z - r, o.x, o.y, o.z + r,
+    )
+    val col = FloatArray(6 * 4) { idx ->
+      when (idx % 4) { 0 -> 1f; 1 -> 0.62f; 2 -> 0.14f; else -> 1f }
+    }
+    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    drawOverlayLines(pos, col, 6, 3.0f)
+    GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+  }
+
+  private fun drawBoundsOverlay(min: Vec3, max: Vec3) {
+    val x0 = min.x; val y0 = min.y; val z0 = min.z
+    val x1 = max.x; val y1 = max.y; val z1 = max.z
+    val pos = floatArrayOf(
+      x0, y0, z0, x1, y0, z0, x1, y0, z0, x1, y0, z1, x1, y0, z1, x0, y0, z1, x0, y0, z1, x0, y0, z0,
+      x0, y1, z0, x1, y1, z0, x1, y1, z0, x1, y1, z1, x1, y1, z1, x0, y1, z1, x0, y1, z1, x0, y1, z0,
+      x0, y0, z0, x0, y1, z0, x1, y0, z0, x1, y1, z0, x1, y0, z1, x1, y1, z1, x0, y0, z1, x0, y1, z1,
+    )
+    val col = FloatArray(24 * 4) { idx ->
+      when (idx % 4) { 0 -> 0.30f; 1 -> 0.85f; 2 -> 1.0f; else -> 0.82f }
+    }
+    drawOverlayLines(pos, col, 24, 1.8f)
+  }
+
+  private fun drawOverlayLines(pos: FloatArray, col: FloatArray, vertCount: Int, width: Float) {
+    if (vertCount <= 0) return
+    GLES20.glUseProgram(lineProgram)
+    GLES20.glUniformMatrix4fv(lMvpLoc, 1, false, viewProjMat, 0)
+    GLES20.glUniform1f(lPointSizeLoc, 1f)
+    GLES20.glUniform1f(lAlphaLoc, 1f)
+    GLES20.glEnable(GLES20.GL_BLEND)
+    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+    GLES20.glLineWidth(width)
+    val pBuf = writeLinePosStagingSlice(pos, vertCount * 3)
+    val cBuf = writeLineColStagingSlice(col, vertCount * 4)
+    pBuf.position(0); cBuf.position(0)
+    GLES20.glEnableVertexAttribArray(lPosLoc)
+    GLES20.glEnableVertexAttribArray(lColorLoc)
+    GLES20.glVertexAttribPointer(lPosLoc, 3, GLES20.GL_FLOAT, false, 0, pBuf)
+    GLES20.glVertexAttribPointer(lColorLoc, 4, GLES20.GL_FLOAT, false, 0, cBuf)
+    GLES20.glDrawArrays(GLES20.GL_LINES, 0, vertCount)
+    GLES20.glDisableVertexAttribArray(lPosLoc)
+    GLES20.glDisableVertexAttribArray(lColorLoc)
+    GLES20.glDisable(GLES20.GL_BLEND)
+  }
+
   private fun drawSceneHelpers(
     scene: SceneData,
     worldMatrices: MutableMap<String, FloatArray>,
     selectedId: String?,
     hiddenActiveCameraId: String?,
+    showCameras: Boolean = true,
+    showLights: Boolean = true,
   ) {
     GLES20.glUseProgram(lineProgram)
     GLES20.glUniform1f(lPointSizeLoc, 1f)
@@ -1295,6 +1471,8 @@ class ViewportRenderer(
 
     for (obj in scene.objects) {
       if (!scene.isEffectivelyVisible(obj.id)) continue
+      if (obj.type == ObjectType.CAMERA && !showCameras) continue
+      if (obj.type == ObjectType.LIGHT && !showLights) continue
       if (obj.type != ObjectType.CAMERA && obj.type != ObjectType.LIGHT) continue
       if (obj.id == hiddenActiveCameraId) continue
       val world = scene.worldMatrix(obj.id, worldMatrices)
@@ -1440,7 +1618,7 @@ class ViewportRenderer(
       GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
       GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_REPEAT)
       GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_REPEAT)
-      val maxTex = maxTextureSize.coerceAtLeast(1024)
+      val maxTex = minOf(maxTextureSize, adaptiveMaxTextureRes).coerceAtLeast(512)
       val uploadBmp = if (bitmap.width > maxTex || bitmap.height > maxTex) {
         val scale = minOf(maxTex.toFloat() / bitmap.width, maxTex.toFloat() / bitmap.height)
         Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt().coerceAtLeast(1), (bitmap.height * scale).toInt().coerceAtLeast(1), true)
@@ -1463,14 +1641,15 @@ class ViewportRenderer(
     }
   }
 
-  private fun pruneUnusedCaches(scene: SceneData) {
-    val activePrimIds = HashSet<String>()
+  private fun pruneUnusedCaches(scene: SceneData, forceExact: Boolean = false) {
+    val activePrimIds = HashSet<String>(scene.objects.size * 2 + 4)
     for (o in scene.objects) for (p in o.primitives) activePrimIds.add(p.id)
-    if (meshCache.size > activePrimIds.size + 12) {
+    val slack = if (forceExact) 0 else 2
+    if (meshCache.size > activePrimIds.size + slack) {
       meshCache.keys.retainAll(activePrimIds)
     }
     synchronized(edgeCache) {
-      if (edgeCache.size > activePrimIds.size + 12) {
+      if (edgeCache.size > activePrimIds.size + slack) {
         edgeCache.keys.retainAll(activePrimIds)
       }
     }
@@ -1479,6 +1658,26 @@ class ViewportRenderer(
     if (staleTex.isNotEmpty()) {
       val ids = staleTex.mapNotNull { textureCache.remove(it)?.glId }.toIntArray()
       if (ids.isNotEmpty()) GLES20.glDeleteTextures(ids.size, ids, 0)
+    }
+  }
+
+  private fun performMemoryTrim(scene: SceneData, critical: Boolean) {
+    pruneUnusedCaches(scene, forceExact = true)
+    synchronized(edgeCache) { edgeCache.clear() }
+    overlayPosScratch = FloatArray(0)
+    overlayColScratch = FloatArray(0)
+    posStagingBuf = null
+    normStagingBuf = null
+    colStagingBuf = null
+    sizeStagingBuf = null
+    linePosStagingBuf = null
+    lineColStagingBuf = null
+    if (critical) {
+      releaseShadowFbo()
+      frameOpaqueDraws.clear()
+      frameBlendDraws.clear()
+      frameWorldMatrices.clear()
+      frameSelectedSubtree.clear()
     }
   }
 
@@ -1571,6 +1770,113 @@ class ViewportRenderer(
     bestId
   } catch (t: Throwable) {
     android.util.Log.e("ViewportRenderer", "pickObject failed", t)
+    null
+  }
+
+  /** Real screen-space box selection matching projected object centers/bounds inside rect. */
+  fun pickObjectsInBox(x0: Float, y0: Float, x1: Float, y1: Float): Set<String> = try {
+    val left = minOf(x0, x1); val right = maxOf(x0, x1)
+    val top = minOf(y0, y1); val bottom = maxOf(y0, y1)
+    val scene = sceneData
+    val vp = lastViewProj
+    val vw = viewportWidth.toFloat()
+    val vh = viewportHeight.toFloat()
+    val cache = mutableMapOf<String, FloatArray>()
+    val result = linkedSetOf<String>()
+    for (obj in scene.objects) {
+      if (!scene.isEffectivelyVisible(obj.id)) continue
+      if (obj.type == ObjectType.IMPORTED_ROOT || obj.type == ObjectType.EMPTY) continue
+      val world = scene.worldMatrix(obj.id, cache)
+      val box = obj.localBounds
+      val center = if (box.isValid) box.transformed(world).center else Mat4.decomposeTranslation(world)
+      val pt = Mat4.projectToScreen(center, vp, vw, vh) ?: continue
+      if (pt.first in left..right && pt.second in top..bottom) {
+        result.add(obj.id)
+      }
+    }
+    result
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "pickObjectsInBox failed", t)
+    emptySet()
+  }
+
+  /**
+   * Real snapping resolver against grid, increment, or actual scene mesh vertices/edges/faces.
+   */
+  fun snapWorldPoint(rawPos: Vec3, ignoreObjectId: String?): Vec3 {
+    val s = settings
+    val effectiveMode = if (s.snapMode != SnapMode.OFF) s.snapMode else if (s.snapToGrid) SnapMode.GRID else SnapMode.OFF
+    if (effectiveMode == SnapMode.OFF) return rawPos
+    return when (effectiveMode) {
+      SnapMode.GRID -> {
+        val step = 0.5f
+        Vec3(kotlin.math.round(rawPos.x / step) * step, kotlin.math.round(rawPos.y / step) * step, kotlin.math.round(rawPos.z / step) * step)
+      }
+      SnapMode.INCREMENT -> {
+        val step = s.snapIncrement.coerceIn(0.05f, 10f)
+        Vec3(kotlin.math.round(rawPos.x / step) * step, kotlin.math.round(rawPos.y / step) * step, kotlin.math.round(rawPos.z / step) * step)
+      }
+      SnapMode.VERTEX, SnapMode.EDGE, SnapMode.FACE -> {
+        snapToSceneGeometry(rawPos, ignoreObjectId, effectiveMode) ?: rawPos
+      }
+      SnapMode.OFF -> rawPos
+    }
+  }
+
+  private fun snapToSceneGeometry(rawPos: Vec3, ignoreObjectId: String?, mode: SnapMode): Vec3? = try {
+    val scene = sceneData
+    val cache = mutableMapOf<String, FloatArray>()
+    var bestPt: Vec3? = null
+    var bestDist = 0.85f
+    for (obj in scene.objects) {
+      if (obj.id == ignoreObjectId || obj.type != ObjectType.MESH || !scene.isEffectivelyVisible(obj.id)) continue
+      val world = scene.worldMatrix(obj.id, cache)
+      for (prim in obj.primitives) {
+        val vCount = minOf(prim.vertexCount, prim.positions.size / 3)
+        if (vCount <= 0) continue
+        if (mode == SnapMode.VERTEX) {
+          val stride = maxOf(1, vCount / 256)
+          var v = 0
+          while (v < vCount) {
+            val b = v * 3
+            val wp = Mat4.transformPoint(world, Vec3(prim.positions[b], prim.positions[b + 1], prim.positions[b + 2]))
+            val d = wp.distanceTo(rawPos)
+            if (d < bestDist) { bestDist = d; bestPt = wp }
+            v += stride
+          }
+        } else {
+          val triCount = prim.indices.size / 3
+          val stride = maxOf(1, triCount / 200)
+          var t = 0
+          while (t < triCount) {
+            val b = t * 3
+            val i0 = prim.indices[b]; val i1 = prim.indices[b + 1]; val i2 = prim.indices[b + 2]
+            if (i0 in 0 until vCount && i1 in 0 until vCount && i2 in 0 until vCount) {
+              val p0 = Mat4.transformPoint(world, Vec3(prim.positions[i0 * 3], prim.positions[i0 * 3 + 1], prim.positions[i0 * 3 + 2]))
+              val p1 = Mat4.transformPoint(world, Vec3(prim.positions[i1 * 3], prim.positions[i1 * 3 + 1], prim.positions[i1 * 3 + 2]))
+              val p2 = Mat4.transformPoint(world, Vec3(prim.positions[i2 * 3], prim.positions[i2 * 3 + 1], prim.positions[i2 * 3 + 2]))
+              if (mode == SnapMode.FACE) {
+                val center = (p0 + p1 + p2) * (1f / 3f)
+                val d = center.distanceTo(rawPos)
+                if (d < bestDist) { bestDist = d; bestPt = center }
+              } else {
+                val e0 = (p0 + p1) * 0.5f
+                val e1 = (p1 + p2) * 0.5f
+                val e2 = (p2 + p0) * 0.5f
+                for (mid in arrayOf(e0, e1, e2)) {
+                  val d = mid.distanceTo(rawPos)
+                  if (d < bestDist) { bestDist = d; bestPt = mid }
+                }
+              }
+            }
+            t += stride
+          }
+        }
+      }
+    }
+    bestPt
+  } catch (t: Throwable) {
+    android.util.Log.e("ViewportRenderer", "snapToSceneGeometry failed", t)
     null
   }
 

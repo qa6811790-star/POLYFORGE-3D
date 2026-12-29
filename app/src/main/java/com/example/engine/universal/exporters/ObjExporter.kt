@@ -54,9 +54,9 @@ object ObjExporter {
           val p = Mat4.transformPoint(world, Vec3(prim.positions[v * 3], prim.positions[v * 3 + 1], prim.positions[v * 3 + 2]))
           objSb.append(String.format(Locale.US, "v %.6f %.6f %.6f\n", p.x, p.y, p.z))
         }
-        val hasUv = prim.uvs != null && prim.uvs.size == vCount * 2
+        val uvs = prim.uvs
+        val hasUv = uvs != null && uvs.size == vCount * 2
         if (hasUv) {
-          val uvs = prim.uvs!!
           for (v in 0 until vCount) {
             objSb.append(String.format(Locale.US, "vt %.6f %.6f\n", uvs[v * 2], 1f - uvs[v * 2 + 1]))
           }

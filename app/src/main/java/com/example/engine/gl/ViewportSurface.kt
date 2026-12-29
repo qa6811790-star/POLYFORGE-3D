@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.SurfaceTexture
 import android.opengl.GLSurfaceView
 import android.util.Log
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.TextureView
 import androidx.compose.runtime.Composable
@@ -63,7 +64,13 @@ class StudioTextureView(
   private val onSculptStrokeMove: (objectId: String, localHit: Vec3, localDelta: Vec3, localNormal: Vec3) -> Unit,
   private val onSculptStrokeEnd: () -> Unit,
   private val onWeightPaintStroke: (objectId: String, localHit: Vec3) -> Unit,
+  private val onBoxSelectRectChanged: (FloatArray?) -> Unit = {},
+  private val onBoxSelectCommit: (Set<String>) -> Unit = {},
+  private val onRightClickContextMenu: (Float, Float) -> Unit = { _, _ -> },
+  private val onCtrlSelectToggle: (String?) -> Unit = { _ -> },
 ) : TextureView(context), TextureView.SurfaceTextureListener {
+
+  @Volatile var boxSelectEnabled: Boolean = false
 
   private var renderThread: EglRenderThread? = null
   @Volatile private var isPaused = false
@@ -97,6 +104,8 @@ class StudioTextureView(
     GIZMO_DRAG,
     SCULPT_STROKE,
     WEIGHT_PAINT,
+    MOUSE_PAN,
+    BOX_SELECT,
   }
 
   init {
@@ -154,15 +163,70 @@ class StudioTextureView(
     }
   }
 
+  override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    if (event.action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+      val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+      if (vScroll != 0f) {
+        val cam = renderer.currentCamera
+        val zoomFactor = if (vScroll > 0f) 0.88f else 1.14f
+        val nextCam = cam.copy(distance = (cam.distance * zoomFactor).coerceIn(0.6f, 180f))
+        renderer.setCameraImmediate(nextCam)
+        onCameraInteraction(nextCam)
+        return true
+      }
+    }
+    return super.onGenericMotionEvent(event)
+  }
+
+  private fun toGlX(viewX: Float): Float {
+    val vw = width.coerceAtLeast(1).toFloat()
+    return viewX * (renderer.viewportWidth.coerceAtLeast(1).toFloat() / vw)
+  }
+
+  private fun toGlY(viewY: Float): Float {
+    val vh = height.coerceAtLeast(1).toFloat()
+    return viewY * (renderer.viewportHeight.coerceAtLeast(1).toFloat() / vh)
+  }
+
   private fun handleTouchEventInternal(event: MotionEvent): Boolean {
+    val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE)
+    val btnState = event.buttonState
+    val isShift = (event.metaState and android.view.KeyEvent.META_SHIFT_ON) != 0
+    val isCtrl = (event.metaState and android.view.KeyEvent.META_CTRL_ON) != 0
+
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
         downX = event.x; downY = event.y
         lastX = event.x; lastY = event.y
         totalDragDist = 0f
 
+        val toolType = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+        val isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+        if (isStylus && (btnState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) {
+          onRightClickContextMenu(event.x, event.y)
+          mode = InteractionMode.NONE
+          return true
+        }
+        if (isMouse) {
+          if ((btnState and MotionEvent.BUTTON_SECONDARY) != 0) {
+            onRightClickContextMenu(event.x, event.y)
+            mode = InteractionMode.NONE
+            return true
+          }
+          if ((btnState and MotionEvent.BUTTON_TERTIARY) != 0) {
+            mode = if (isShift) InteractionMode.MOUSE_PAN else InteractionMode.ORBIT
+            return true
+          }
+        }
+
+        if (boxSelectEnabled && renderer.selectionMode == SelectionMode.OBJECT) {
+          mode = InteractionMode.BOX_SELECT
+          onBoxSelectRectChanged(floatArrayOf(downX, downY, downX, downY))
+          return true
+        }
+
         if (renderer.sculptModeEnabled) {
-          val hit = renderer.pickSelectedMeshHit(event.x, event.y)
+          val hit = renderer.pickSelectedMeshHit(toGlX(event.x), toGlY(event.y))
           if (hit != null) {
             mode = InteractionMode.SCULPT_STROKE
             dragObjectId = hit.objectId
@@ -175,7 +239,7 @@ class StudioTextureView(
           }
         }
         if (renderer.weightPaintEnabled) {
-          val hit = renderer.pickSelectedMeshHit(event.x, event.y)
+          val hit = renderer.pickSelectedMeshHit(toGlX(event.x), toGlY(event.y))
           if (hit != null) {
             mode = InteractionMode.WEIGHT_PAINT
             dragObjectId = hit.objectId
@@ -185,7 +249,7 @@ class StudioTextureView(
           }
         }
 
-        val hitAxis = renderer.hitTestGizmo(event.x, event.y)
+        val hitAxis = renderer.hitTestGizmo(toGlX(event.x), toGlY(event.y))
         val selId = renderer.selectedObjectId
         val selObj = renderer.sceneData.findObject(selId)
 
@@ -251,7 +315,7 @@ class StudioTextureView(
 
         when (mode) {
           InteractionMode.SCULPT_STROKE -> {
-            val hit = renderer.pickSelectedMeshHit(event.x, event.y)
+            val hit = renderer.pickSelectedMeshHit(toGlX(event.x), toGlY(event.y))
             if (hit != null) {
               val prev = lastSculptLocalHit ?: hit.localPoint
               val delta = hit.localPoint - prev
@@ -262,11 +326,26 @@ class StudioTextureView(
             }
           }
           InteractionMode.WEIGHT_PAINT -> {
-            val hit = renderer.pickSelectedMeshHit(event.x, event.y)
+            val hit = renderer.pickSelectedMeshHit(toGlX(event.x), toGlY(event.y))
             if (hit != null) {
               renderer.brushPreviewWorldPos = hit.worldPoint
               onWeightPaintStroke(hit.objectId, hit.localPoint)
             }
+          }
+          InteractionMode.BOX_SELECT -> {
+            onBoxSelectRectChanged(floatArrayOf(downX, downY, event.x, event.y))
+          }
+          InteractionMode.MOUSE_PAN -> {
+            val cam = renderer.currentCamera
+            val panFactor = cam.distance * 0.0014f
+            val yawRad = Math.toRadians(cam.yawDeg.toDouble())
+            val right = Vec3(cos(yawRad).toFloat(), 0f, -sin(yawRad).toFloat())
+            val eyeDir = (cam.target - cam.eyePosition()).normalized()
+            val up = right.cross(eyeDir).normalized()
+            val newTarget = cam.target - right * (dx * panFactor) - up * (dy * panFactor)
+            val nextCam = cam.copy(target = newTarget)
+            renderer.setCameraImmediate(nextCam)
+            onCameraInteraction(nextCam)
           }
           InteractionMode.ORBIT -> {
             val cam = renderer.currentCamera
@@ -299,7 +378,12 @@ class StudioTextureView(
       }
 
       MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-        if (mode == InteractionMode.SCULPT_STROKE) {
+        if (mode == InteractionMode.BOX_SELECT) {
+          onBoxSelectRectChanged(null)
+          if (event.actionMasked == MotionEvent.ACTION_UP && totalDragDist >= 8f) {
+            onBoxSelectCommit(renderer.pickObjectsInBox(toGlX(downX), toGlY(downY), toGlX(event.x), toGlY(event.y)))
+          }
+        } else if (mode == InteractionMode.SCULPT_STROKE) {
           renderer.brushPreviewWorldPos = null
           lastSculptLocalHit = null
           dragObjectId = null
@@ -312,23 +396,25 @@ class StudioTextureView(
         } else if (mode == InteractionMode.ORBIT && totalDragDist < 18f && event.actionMasked == MotionEvent.ACTION_UP) {
           when (renderer.selectionMode) {
             SelectionMode.VERTEX -> {
-              renderer.pickVertex(event.x, event.y)?.let(onTapVertex)
+              renderer.pickVertex(toGlX(event.x), toGlY(event.y))?.let(onTapVertex)
             }
             SelectionMode.EDGE -> {
-              renderer.pickEdge(event.x, event.y)?.let(onTapEdge)
+              renderer.pickEdge(toGlX(event.x), toGlY(event.y))?.let(onTapEdge)
             }
             SelectionMode.FACE -> {
-              renderer.pickFace(event.x, event.y)?.let(onTapFace)
+              renderer.pickFace(toGlX(event.x), toGlY(event.y))?.let(onTapFace)
             }
             SelectionMode.OBJECT -> {
-              val picked = renderer.pickObject(event.x, event.y)
+              val picked = renderer.pickObject(toGlX(event.x), toGlY(event.y))
               val now = System.currentTimeMillis()
               val isDoubleTap = (now - lastTapTime < 320L) && hypot(event.x - lastTapX, event.y - lastTapY) < 42f
               lastTapTime = now
               lastTapX = event.x
               lastTapY = event.y
 
-              if (picked != null) {
+              if (isMouse && (isShift || isCtrl) && picked != null) {
+                onCtrlSelectToggle(picked)
+              } else if (picked != null) {
                 onSelectObject(picked)
                 if (isDoubleTap) onFrameObject(picked)
               } else {
@@ -353,19 +439,24 @@ class StudioTextureView(
     val eyeToTarget = (cam.target - cam.eyePosition()).normalized()
     val screenUp = screenRight.cross(eyeToTarget).normalized()
     val screenDeltaWorld = (screenRight * totalDx - screenUp * totalDy) * (cam.distance * 0.0021f)
-    val snap = renderer.settings.snapToGrid
+    val snap = renderer.settings.snapToGrid || renderer.settings.snapMode != com.example.engine.scene.SnapMode.OFF
+    val isLocal = renderer.settings.transformSpace == com.example.engine.scene.TransformSpace.LOCAL
+    val localMat = if (isLocal) init.copy(scale = Vec3.ONE).toMatrix() else null
 
     val updated = when (renderer.activeTool) {
       TransformTool.MOVE -> {
+        val axisX = if (localMat != null) com.example.engine.math.Mat4.transformDirection(localMat, Vec3.RIGHT).normalized() else Vec3.RIGHT
+        val axisY = if (localMat != null) com.example.engine.math.Mat4.transformDirection(localMat, Vec3.UP).normalized() else Vec3.UP
+        val axisZ = if (localMat != null) com.example.engine.math.Mat4.transformDirection(localMat, Vec3.FORWARD).normalized() else Vec3.FORWARD
         val delta = when (draggingAxis) {
-          GizmoAxis.X -> Vec3(screenDeltaWorld.dot(Vec3.RIGHT), 0f, 0f)
-          GizmoAxis.Y -> Vec3(0f, screenDeltaWorld.dot(Vec3.UP), 0f)
-          GizmoAxis.Z -> Vec3(0f, 0f, screenDeltaWorld.dot(Vec3.FORWARD))
+          GizmoAxis.X -> axisX * screenDeltaWorld.dot(axisX)
+          GizmoAxis.Y -> axisY * screenDeltaWorld.dot(axisY)
+          GizmoAxis.Z -> axisZ * screenDeltaWorld.dot(axisZ)
           else -> screenDeltaWorld
         }
         var pos = init.position + delta
         if (snap) {
-          pos = Vec3(snapVal(pos.x, 0.25f), snapVal(pos.y, 0.25f), snapVal(pos.z, 0.25f))
+          pos = renderer.snapWorldPoint(pos, objId)
         }
         init.copy(position = pos)
       }
@@ -484,7 +575,9 @@ class StudioTextureView(
         val gl = eglContext.gl as? GL10
         renderer.onSurfaceCreated(gl, eglConfig)
 
-        val targetFrameNs = 16_666_666L
+        var appliedScale = -1f
+        var rawSurfaceW = width
+        var rawSurfaceH = height
         while (!shouldExit) {
           synchronized(lock) {
             while (paused && !shouldExit) {
@@ -498,15 +591,24 @@ class StudioTextureView(
           if (shouldExit) break
 
           val frameStart = System.nanoTime()
-          if (sizeChanged) {
+          val desiredScale = (renderer as? ViewportRenderer)?.adaptiveRenderScale?.coerceIn(0.55f, 1.0f) ?: 1.0f
+          if (sizeChanged || abs(desiredScale - appliedScale) > 0.03f) {
             val w: Int
             val h: Int
             synchronized(lock) {
-              w = width
-              h = height
-              sizeChanged = false
+              if (sizeChanged) {
+                rawSurfaceW = width
+                rawSurfaceH = height
+                sizeChanged = false
+              }
+              w = rawSurfaceW
+              h = rawSurfaceH
             }
-            renderer.onSurfaceChanged(gl, w, h)
+            appliedScale = desiredScale
+            val scaledW = (w * desiredScale).toInt().coerceAtLeast(1)
+            val scaledH = (h * desiredScale).toInt().coerceAtLeast(1)
+            runCatching { surfaceTexture.setDefaultBufferSize(scaledW, scaledH) }
+            renderer.onSurfaceChanged(gl, scaledW, scaledH)
           }
 
           renderer.onDrawFrame(gl)
@@ -519,6 +621,7 @@ class StudioTextureView(
             }
           }
 
+          val targetFrameNs = (renderer as? ViewportRenderer)?.adaptiveTargetFrameNs?.coerceIn(8_000_000L, 66_000_000L) ?: 16_666_666L
           val elapsed = System.nanoTime() - frameStart
           val remainingMs = (targetFrameNs - elapsed) / 1_000_000L
           val sleepMs = if (remainingMs > 1L) remainingMs else 6L
@@ -551,22 +654,49 @@ class StudioTextureView(
         val version = IntArray(2)
         if (!e.eglInitialize(display, version)) return false
 
-        val configSpec = intArrayOf(
-          EGL10.EGL_RENDERABLE_TYPE, 4, // EGL_OPENGL_ES2_BIT
-          EGL10.EGL_RED_SIZE, 8,
-          EGL10.EGL_GREEN_SIZE, 8,
-          EGL10.EGL_BLUE_SIZE, 8,
-          EGL10.EGL_ALPHA_SIZE, 8,
-          EGL10.EGL_DEPTH_SIZE, 16,
-          EGL10.EGL_STENCIL_SIZE, 0,
-          EGL10.EGL_NONE,
+        // Universal EGL config fallback chain for Adreno, Mali, Immortalis, PowerVR, Xclipse, and emulators
+        val candidateSpecs = arrayOf(
+          intArrayOf(
+            EGL10.EGL_RENDERABLE_TYPE, 4, // EGL_OPENGL_ES2_BIT
+            EGL10.EGL_RED_SIZE, 8,
+            EGL10.EGL_GREEN_SIZE, 8,
+            EGL10.EGL_BLUE_SIZE, 8,
+            EGL10.EGL_ALPHA_SIZE, 8,
+            EGL10.EGL_DEPTH_SIZE, 24,
+            EGL10.EGL_STENCIL_SIZE, 0,
+            EGL10.EGL_NONE,
+          ),
+          intArrayOf(
+            EGL10.EGL_RENDERABLE_TYPE, 4,
+            EGL10.EGL_RED_SIZE, 8,
+            EGL10.EGL_GREEN_SIZE, 8,
+            EGL10.EGL_BLUE_SIZE, 8,
+            EGL10.EGL_ALPHA_SIZE, 8,
+            EGL10.EGL_DEPTH_SIZE, 16,
+            EGL10.EGL_STENCIL_SIZE, 0,
+            EGL10.EGL_NONE,
+          ),
+          intArrayOf(
+            EGL10.EGL_RENDERABLE_TYPE, 4,
+            EGL10.EGL_RED_SIZE, 5,
+            EGL10.EGL_GREEN_SIZE, 6,
+            EGL10.EGL_BLUE_SIZE, 5,
+            EGL10.EGL_ALPHA_SIZE, 0,
+            EGL10.EGL_DEPTH_SIZE, 16,
+            EGL10.EGL_STENCIL_SIZE, 0,
+            EGL10.EGL_NONE,
+          ),
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfig = IntArray(1)
-        if (!e.eglChooseConfig(display, configSpec, configs, 1, numConfig) || numConfig[0] <= 0) {
-          return false
+        var chosenConfig: EGLConfig? = null
+        for (spec in candidateSpecs) {
+          if (e.eglChooseConfig(display, spec, configs, 1, numConfig) && numConfig[0] > 0 && configs[0] != null) {
+            chosenConfig = configs[0]
+            break
+          }
         }
-        val config = configs[0] ?: return false
+        val config = chosenConfig ?: return false
         eglConfig = config
 
         val attribList = intArrayOf(0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, 2, EGL10.EGL_NONE)
@@ -648,6 +778,12 @@ fun ViewportSurface(
   onSculptStrokeMove: (String, Vec3, Vec3, Vec3) -> Unit = { _, _, _, _ -> },
   onSculptStrokeEnd: () -> Unit = {},
   onWeightPaintStroke: (String, Vec3) -> Unit = { _, _ -> },
+  boxSelectEnabled: Boolean = false,
+  onBoxSelectRectChanged: (FloatArray?) -> Unit = {},
+  onBoxSelectCommit: (Set<String>) -> Unit = {},
+  onRightClickContextMenu: (Float, Float) -> Unit = { _, _ -> },
+  onCtrlSelectToggle: (String?) -> Unit = {},
+  adaptiveProfile: com.example.engine.device.AdaptivePerformanceProfile? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -674,6 +810,15 @@ fun ViewportSurface(
   renderer.sculptModeEnabled = sculptModeEnabled
   renderer.weightPaintEnabled = weightPaintEnabled
   renderer.brushPreviewRadius = brushRadius
+  adaptiveProfile?.let { ap ->
+    renderer.adaptiveRenderScale = ap.viewportRenderScale
+    renderer.adaptiveTargetFrameNs = ap.targetFrameNs
+    renderer.adaptiveMaxTextureRes = ap.maxTextureResolution
+    renderer.adaptiveAoAllowed = ap.aoAllowed
+    renderer.adaptiveShadowsAllowed = ap.shadowsAllowed
+    renderer.adaptiveShadowCap = ap.shadowCap
+    renderer.adaptiveLodFactor = ap.lodDetailFactor
+  }
 
   LaunchedEffect(cameraCommand?.first) {
     cameraCommand?.second?.let { renderer.animateCameraTo(it) }
@@ -713,10 +858,19 @@ fun ViewportSurface(
       onSculptStrokeMove = onSculptStrokeMove,
       onSculptStrokeEnd = onSculptStrokeEnd,
       onWeightPaintStroke = onWeightPaintStroke,
+      onBoxSelectRectChanged = onBoxSelectRectChanged,
+      onBoxSelectCommit = onBoxSelectCommit,
+      onRightClickContextMenu = onRightClickContextMenu,
+      onCtrlSelectToggle = onCtrlSelectToggle,
     )
   }
+  textureView.boxSelectEnabled = boxSelectEnabled
 
-  DisposableEffect(lifecycleOwner, textureView) {
+  DisposableEffect(lifecycleOwner, textureView, renderer) {
+    val memListener = com.example.engine.diagnostics.MemoryPressureMonitor.Listener { critical ->
+      renderer.requestMemoryTrim(critical)
+    }
+    com.example.engine.diagnostics.MemoryPressureMonitor.register(memListener)
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
         Lifecycle.Event.ON_RESUME -> textureView.onHostResume()
@@ -726,6 +880,7 @@ fun ViewportSurface(
     }
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose {
+      com.example.engine.diagnostics.MemoryPressureMonitor.unregister(memListener)
       lifecycleOwner.lifecycle.removeObserver(observer)
       textureView.onHostPause()
     }

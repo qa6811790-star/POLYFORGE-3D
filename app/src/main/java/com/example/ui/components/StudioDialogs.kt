@@ -68,6 +68,7 @@ import com.example.R
 import com.example.engine.gltf.GltfImportProgress
 import com.example.engine.gltf.GltfLoader
 import com.example.engine.scene.CameraPreset
+import com.example.engine.scene.InterfaceMode
 import com.example.engine.scene.PrimitiveKind
 import com.example.engine.scene.ViewportSettings
 import com.example.ui.theme.StudioBorder
@@ -187,6 +188,11 @@ fun StudioSettingsSheet(
   onUpdateSettings: ((ViewportSettings) -> ViewportSettings) -> Unit,
   onSelectCameraPreset: (CameraPreset) -> Unit,
   onResetScene: () -> Unit,
+  deviceHardwareProfile: com.example.engine.device.DeviceHardwareProfile? = null,
+  adaptiveProfile: com.example.engine.device.AdaptivePerformanceProfile? = null,
+  onSelectQualityPreset: (com.example.engine.device.QualityPreset) -> Unit = {},
+  onToggleAdaptiveScaling: (Boolean) -> Unit = {},
+  onRefreshDeviceInfo: () -> Unit = {},
 ) {
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -233,6 +239,27 @@ fun StudioSettingsSheet(
           SettingSwitchRow(stringResource(R.string.setting_show_axes), settings.showAxes) { v ->
             onUpdateSettings { it.copy(showAxes = v) }
           }
+          SettingSwitchRow("Floor Frame", settings.showFloor) { v ->
+            onUpdateSettings { it.copy(showFloor = v) }
+          }
+          SettingSwitchRow("3D Cursor", settings.showCursor3D) { v ->
+            onUpdateSettings { it.copy(showCursor3D = v) }
+          }
+          SettingSwitchRow("Object Origin", settings.showObjectOrigin) { v ->
+            onUpdateSettings { it.copy(showObjectOrigin = v) }
+          }
+          SettingSwitchRow("Selection Outline", settings.showSelectionOutline) { v ->
+            onUpdateSettings { it.copy(showSelectionOutline = v) }
+          }
+          SettingSwitchRow("Camera Guides", settings.showCameraGuides) { v ->
+            onUpdateSettings { it.copy(showCameraGuides = v) }
+          }
+          SettingSwitchRow("Light Guides", settings.showLightGuides) { v ->
+            onUpdateSettings { it.copy(showLightGuides = v) }
+          }
+          SettingSwitchRow("Measurements (Bounds)", settings.showMeasurements) { v ->
+            onUpdateSettings { it.copy(showMeasurements = v) }
+          }
           SettingSwitchRow(stringResource(R.string.setting_show_helpers), settings.showHelpers) { v ->
             onUpdateSettings { it.copy(showHelpers = v) }
           }
@@ -250,6 +277,154 @@ fun StudioSettingsSheet(
           }
           SettingSwitchRow(stringResource(R.string.setting_auto_frame), settings.autoFrameImports) { v ->
             onUpdateSettings { it.copy(autoFrameImports = v) }
+          }
+        }
+      }
+
+      Text(
+        text = "Interface & Desktop Mode",
+        style = MaterialTheme.typography.titleSmall,
+        color = StudioTextSecondary,
+      )
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = StudioSurface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+      ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            InterfaceMode.entries.forEach { mode ->
+              val selected = settings.interfaceMode == mode
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (selected) StudioOrange else StudioSurfaceElevated,
+                border = androidx.compose.foundation.BorderStroke(
+                  1.dp,
+                  if (selected) StudioOrange else StudioBorderBright,
+                ),
+                modifier = Modifier
+                  .weight(1f)
+                  .clip(RoundedCornerShape(8.dp))
+                  .clickable { onUpdateSettings { it.copy(interfaceMode = mode) } }
+                  .testTag("settings_interface_mode_${mode.name.lowercase()}"),
+              ) {
+                Box(
+                  modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = mode.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (selected) Color(0xFF14161A) else StudioTextPrimary,
+                    maxLines = 1,
+                  )
+                }
+              }
+            }
+          }
+          SettingSwitchRow(
+            label = "Auto-rotate landscape in Desktop Mode",
+            checked = settings.autoRotateLandscapeInDesktop,
+          ) { v ->
+            onUpdateSettings { it.copy(autoRotateLandscapeInDesktop = v) }
+          }
+          Text(
+            text = "Automatic uses Mobile layout in portrait and PC-Style Desktop layout in landscape or wide screens. Orientation switches preserve the live scene without reloading.",
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary,
+          )
+        }
+      }
+
+      Text(
+        text = "Device & Adaptive Performance",
+        style = MaterialTheme.typography.titleSmall,
+        color = StudioTextSecondary,
+      )
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = StudioSurface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+      ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            com.example.engine.device.QualityPreset.entries.forEach { preset ->
+              val selected = settings.qualityPreset == preset
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (selected) StudioOrange else StudioSurfaceElevated,
+                border = androidx.compose.foundation.BorderStroke(
+                  1.dp,
+                  if (selected) StudioOrange else StudioBorderBright,
+                ),
+                modifier = Modifier
+                  .weight(1f)
+                  .clip(RoundedCornerShape(8.dp))
+                  .clickable { onSelectQualityPreset(preset) }
+                  .testTag("settings_quality_preset_${preset.name.lowercase()}"),
+              ) {
+                Box(
+                  modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = preset.shortLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (selected) Color(0xFF14161A) else StudioTextPrimary,
+                    maxLines = 1,
+                  )
+                }
+              }
+            }
+          }
+          SettingSwitchRow(
+            label = "Adaptive thermal & memory scaling",
+            checked = settings.adaptivePerformanceEnabled,
+          ) { enabled ->
+            onToggleAdaptiveScaling(enabled)
+          }
+          adaptiveProfile?.let { ap ->
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = StudioPanelSolid,
+              border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+            ) {
+              Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                  text = "Active: ${ap.effectiveTier.label} • ${(ap.viewportRenderScale * 100).toInt()}% scale • ${ap.targetFps} FPS • ${ap.maxTextureResolution}px tex",
+                  style = StudioMonoStyle,
+                  color = StudioOrange,
+                )
+                Text(
+                  text = "${ap.reasonSummary}${if (!ap.shadowsAllowed) " • Shadows paused" else " • Shadow cap ${ap.shadowCap.label}"}",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = StudioTextSecondary,
+                )
+              }
+            }
+          }
+          deviceHardwareProfile?.let { hw ->
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text("Android ${hw.androidRelease} (API ${hw.androidApi}) • ${hw.cpuCores} CPU cores • ${hw.availableRamMb}/${hw.totalRamMb} MB RAM", style = StudioMonoStyle, color = StudioTextSecondary)
+              Text("GPU: ${hw.gpuVendorFamily} • ${hw.gpuInfo.renderer}", style = StudioMonoStyle, color = StudioTextSecondary, maxLines = 2)
+              Text("Max Tex: ${hw.gpuInfo.maxTextureSize}px • GLES: ${hw.reqGlEsVersionHex} • Vulkan HW: ${if (hw.supportsVulkan) "Level ${hw.vulkanHardwareLevel}" else "No"}", style = StudioMonoStyle, color = StudioTextSecondary)
+              Text("Display: ${hw.displayWidthPx}×${hw.displayHeightPx} @ ${hw.refreshRateHz.toInt()} Hz • Thermal: ${hw.thermalLevel.label} • Storage: ${hw.availableStorageMb} MB", style = StudioMonoStyle, color = StudioTextSecondary)
+              Text("Rendering path: OpenGL ES 2.0 universal baseline (Vulkan is probed for capability reporting only).", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+            }
+          }
+          OutlinedButton(
+            onClick = onRefreshDeviceInfo,
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_refresh_device_info"),
+            shape = RoundedCornerShape(9.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorderBright),
+          ) {
+            Text("Refresh Device Diagnostics", style = MaterialTheme.typography.labelMedium, color = StudioTextPrimary)
           }
         }
       }

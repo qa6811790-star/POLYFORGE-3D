@@ -403,7 +403,8 @@ object OffscreenRenderEngine {
           finalBitmap = previewBmp
         }
 
-        val previewCopy = finalBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+        val emitPreview = (s == 0 || s == totalSamples - 1 || totalSamples <= 4 || (s + 1) % 2 == 0)
+        val previewCopy = if (emitPreview) finalBitmap?.copy(Bitmap.Config.ARGB_8888, false) else null
         onProgress(RenderProgress(s + 1, totalSamples, System.currentTimeMillis() - startMs, previewCopy))
       }
 
@@ -436,34 +437,7 @@ object OffscreenRenderEngine {
    * Saves a rendered still image to the Android Pictures/POLYFORGE 3D gallery using MediaStore.
    */
   fun saveBitmapToGallery(context: Context, bitmap: Bitmap, projectName: String): Result<String> {
-    return try {
-      val safeName = projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "polyforge" }
-      val fileName = "${safeName}_${System.currentTimeMillis()}.png"
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val values = ContentValues().apply {
-          put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-          put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-          put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/POLYFORGE 3D")
-          put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-          ?: return Result.failure(IllegalStateException("Could not create MediaStore entry"))
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-          bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-        values.clear()
-        values.put(MediaStore.Images.Media.IS_PENDING, 0)
-        context.contentResolver.update(uri, values, null, null)
-        Result.success("Saved to Pictures/POLYFORGE 3D/$fileName")
-      } else {
-        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "POLYFORGE 3D")
-        dir.mkdirs()
-        val file = File(dir, fileName)
-        FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }
-        Result.success("Saved to ${file.absolutePath}")
-      }
-    } catch (t: Throwable) {
-      Result.failure(t)
-    }
+    return GalleryMediaSaver.savePngToGallery(context, bitmap, projectName, quality = 100)
+      .map { it.displayLocation }
   }
 }

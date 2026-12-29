@@ -237,6 +237,8 @@ data class StudioUiState(
   // Step 20 AI 3D Generator
   val showAi3DGenerator: Boolean = false,
   val ai3dRequest: Ai3DGenerationRequest = Ai3DGenerationRequest(),
+  val ai3dServiceConfig: com.example.engine.ai3d.Ai3DServiceConfig = com.example.engine.ai3d.Ai3DServiceConfig(),
+  val isTestingAi3dConnection: Boolean = false,
   val ai3dStatus: Ai3DJobStatus = Ai3DJobStatus(),
   val ai3dGeneratedAsset: Ai3DGeneratedAsset? = null,
   // Step 21 Motion Capture System
@@ -268,7 +270,23 @@ data class StudioUiState(
   val lastExportWarnings: List<String> = emptyList(),
   val pendingExportFormat: ModelFormat = ModelFormat.GLB,
   val pendingExportOptions: ExportOptions = ExportOptions(),
+  // Step 24-27 Workspace, Multi-Editor & Desktop Mode
+  val activeWorkspace: com.example.engine.workspace.WorkspaceType = com.example.engine.workspace.WorkspaceType.LAYOUT,
+  val workspaceConfigs: Map<com.example.engine.workspace.WorkspaceType, com.example.engine.workspace.WorkspaceLayoutConfig> = com.example.engine.workspace.WorkspaceManager.allDefaults(false),
+  val savedLayoutNames: List<String> = emptyList(),
+  val showSaveLayoutDialog: Boolean = false,
+  val showCommandSearchDialog: Boolean = false,
+  val showContextMenuAt: Pair<Float, Float>? = null,
+  val isBoxSelectActive: Boolean = false,
+  val boxSelectRect: FloatArray? = null,
+  val pendingModifierAxis: com.example.engine.modeling.MirrorAxis = com.example.engine.modeling.MirrorAxis.X,
+  // Universal Device Compatibility & Adaptive Performance
+  val deviceHardwareProfile: com.example.engine.device.DeviceHardwareProfile? = null,
+  val adaptivePerformanceProfile: com.example.engine.device.AdaptivePerformanceProfile =
+    com.example.engine.device.AdaptivePerformanceEngine.computeProfile(null, com.example.engine.device.QualityPreset.AUTO),
 ) {
+  val activeWorkspaceConfig: com.example.engine.workspace.WorkspaceLayoutConfig
+    get() = workspaceConfigs[activeWorkspace] ?: com.example.engine.workspace.WorkspaceManager.defaultConfig(activeWorkspace)
   val activeSceneSlot: StudioSceneSlot?
     get() = sceneSlots.firstOrNull { it.id == activeSceneId } ?: sceneSlots.firstOrNull()
   val selectedObject: SceneObject?
@@ -292,8 +310,50 @@ class StudioViewModel : ViewModel() {
 
   private val undoStack = ArrayDeque<SceneData>()
   private val redoStack = ArrayDeque<SceneData>()
-  private val maxHistory = 40
+  private val maxHistory = 20
   private var gestureStartSnapshot: SceneData? = null
+  private val memoryPressureListener = com.example.engine.diagnostics.MemoryPressureMonitor.Listener { critical ->
+    onMemoryPressure(critical)
+  }
+  private val deviceProfileListener = com.example.engine.device.DeviceCapabilityEngine.Listener { profile ->
+    _uiState.update { st ->
+      val nextAdaptive = if (st.settings.adaptivePerformanceEnabled) {
+        com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+          hardware = profile,
+          preset = st.settings.qualityPreset,
+          measuredFps = st.renderFps.takeIf { it > 0 } ?: 60,
+        )
+      } else {
+        com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+          hardware = profile,
+          preset = st.settings.qualityPreset,
+          thermalOverride = com.example.engine.device.ThermalLevel.NONE,
+          memoryCritical = false,
+          measuredFps = 60,
+        )
+      }
+      st.copy(deviceHardwareProfile = profile, adaptivePerformanceProfile = nextAdaptive)
+    }
+  }
+
+  init {
+    com.example.engine.diagnostics.MemoryPressureMonitor.register(memoryPressureListener)
+    com.example.engine.device.DeviceCapabilityEngine.registerListener(deviceProfileListener)
+  }
+
+  private fun onMemoryPressure(critical: Boolean) {
+    val keep = if (critical) 4 else 10
+    while (undoStack.size > keep) undoStack.removeFirst()
+    while (redoStack.size > keep / 2) redoStack.removeFirst()
+    if (critical) {
+      nodeBaseMeshes.clear()
+      savedCompGraphJson = null
+      savedRigJson = null
+      savedNodeGraphJson = null
+    }
+    syncHistoryFlags()
+    recomputeAdaptiveProfile(memoryCritical = critical)
+  }
   private var cameraCmdCounter = 0L
   private var playbackJob: Job? = null
   private var statusJob: Job? = null
@@ -786,7 +846,13 @@ class StudioViewModel : ViewModel() {
   fun onGizmoAxisChanged(axis: GizmoAxis) = _uiState.update { it.copy(activeGizmoAxis = axis) }
   fun onCameraChanged(state: OrbitCameraState) = _uiState.update { it.copy(cameraState = state) }
   fun onFpsUpdated(fps: Int) {
-    if (_uiState.value.renderFps != fps) _uiState.update { it.copy(renderFps = fps) }
+    val prev = _uiState.value.renderFps
+    if (prev != fps) {
+      _uiState.update { it.copy(renderFps = fps) }
+      if ((prev in 1..20) != (fps in 1..20)) {
+        recomputeAdaptiveProfile(measuredFps = fps)
+      }
+    }
   }
 
   fun toggleInspector(open: Boolean? = null, tab: InspectorTab? = null) {
@@ -1121,7 +1187,9 @@ class StudioViewModel : ViewModel() {
             result.textures.values.forEach { tex ->
               try {
                 if (!tex.bitmap.isRecycled) tex.bitmap.recycle()
-              } catch (_: Exception) {}
+              } catch (e: Exception) {
+                android.util.Log.w("StudioViewModel", "Failed recycling cancelled import texture", e)
+              }
             }
           }
           showStatus("Model import cancelled")
@@ -1922,7 +1990,7 @@ class StudioViewModel : ViewModel() {
     return lo.coerceIn(0, times.size - 2)
   }
 
-  private fun showStatus(message: String) {
+  fun showStatus(message: String) {
     statusJob?.cancel()
     _uiState.update { it.copy(statusBanner = message) }
     statusJob = viewModelScope.launch {
@@ -2562,23 +2630,12 @@ class StudioViewModel : ViewModel() {
   fun cancelSeqExport() { seqExportCancelled.set(true); seqExportJob?.cancel() }
 
   fun saveSeqExportToGallery(context: Context, file: File) {
+    val appCtx = context.applicationContext
     viewModelScope.launch {
       val res = withContext(Dispatchers.IO) {
-        runCatching {
-          val values = android.content.ContentValues().apply {
-            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-              put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_MOVIES + "/POLYFORGE")
-            }
-          }
-          val uri = context.contentResolver.insert(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: error("Could not create MediaStore entry")
-          context.contentResolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
-          uri
-        }
+        com.example.engine.render.GalleryMediaSaver.saveVideoToGallery(appCtx, file, file.name)
       }
-      res.onSuccess { showStatus("Saved sequence MP4 to Movies/POLYFORGE") }
+      res.onSuccess { saved -> showStatus(saved.displayLocation) }
         .onFailure { showStatus("Save failed: ${it.message}") }
     }
   }
@@ -2801,22 +2858,17 @@ class StudioViewModel : ViewModel() {
 
   fun saveCompositedPng(context: Context) {
     val bmp = _uiState.value.compPreviewBitmap ?: return
+    val appCtx = context.applicationContext
     viewModelScope.launch {
       val res = withContext(Dispatchers.IO) {
-        runCatching {
-          val values = android.content.ContentValues().apply {
-            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "polyforge_comp_${System.currentTimeMillis()}.png")
-            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/png")
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-              put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_PICTURES + "/POLYFORGE")
-            }
-          }
-          val uri = context.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: error("Could not create image entry")
-          context.contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
-        }
+        com.example.engine.render.GalleryMediaSaver.savePngToGallery(
+          context = appCtx,
+          bitmap = bmp,
+          baseName = "polyforge_comp",
+          quality = 95,
+        )
       }
-      res.onSuccess { showStatus("Saved composite PNG to Pictures/POLYFORGE") }
+      res.onSuccess { saved -> showStatus(saved.displayLocation) }
         .onFailure { showStatus("Save failed: ${it.message}") }
     }
   }
@@ -3028,11 +3080,80 @@ class StudioViewModel : ViewModel() {
   // =========================================================================
   // STEP 20 — AI 3D GENERATOR
   // =========================================================================
-  fun openAi3DGenerator() { _uiState.update { it.copy(showAi3DGenerator = true) } }
+  fun openAi3DGenerator(context: Context? = null) {
+    val ctx = context?.applicationContext ?: appContextRef
+    val cfg = ctx?.let { Ai3DGeneratorEngine.loadConfig(it) }
+    _uiState.update { s ->
+      if (cfg != null) {
+        s.copy(
+          showAi3DGenerator = true,
+          ai3dServiceConfig = cfg,
+          ai3dRequest = s.ai3dRequest.copy(backendProxyUrl = cfg.backendProxyUrl),
+        )
+      } else {
+        s.copy(showAi3DGenerator = true)
+      }
+    }
+  }
   fun closeAi3DGenerator() { _uiState.update { it.copy(showAi3DGenerator = false) } }
 
   fun updateAi3DRequest(fn: (Ai3DGenerationRequest) -> Ai3DGenerationRequest) {
     _uiState.update { it.copy(ai3dRequest = fn(it.ai3dRequest)) }
+  }
+
+  fun saveAi3DServiceConfig(
+    context: Context,
+    provider: com.example.engine.ai3d.Ai3DProvider,
+    proxyUrl: String,
+    proxyToken: String?,
+    meshyKey: String?,
+  ) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val updated = withContext(Dispatchers.IO) {
+        Ai3DGeneratorEngine.saveConfig(appCtx, provider, proxyUrl, proxyToken, meshyKey)
+      }
+      _uiState.update {
+        it.copy(
+          ai3dServiceConfig = updated,
+          ai3dRequest = it.ai3dRequest.copy(backendProxyUrl = updated.backendProxyUrl),
+          ai3dStatus = Ai3DJobStatus(),
+        )
+      }
+      showStatus(updated.configState.label)
+    }
+  }
+
+  fun testAi3DConnection(context: Context) {
+    val appCtx = context.applicationContext
+    if (_uiState.value.isTestingAi3dConnection) return
+    _uiState.update { it.copy(isTestingAi3dConnection = true) }
+    viewModelScope.launch {
+      val currentCfg = withContext(Dispatchers.IO) { Ai3DGeneratorEngine.loadConfig(appCtx) }
+      val (state, msg) = Ai3DGeneratorEngine.testConnection(appCtx, currentCfg)
+      _uiState.update {
+        it.copy(
+          isTestingAi3dConnection = false,
+          ai3dServiceConfig = currentCfg.copy(configState = state, statusMessage = msg),
+        )
+      }
+      showStatus(state.label)
+    }
+  }
+
+  fun clearAi3DServiceConfig(context: Context) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val cleared = withContext(Dispatchers.IO) { Ai3DGeneratorEngine.clearConfig(appCtx) }
+      _uiState.update {
+        it.copy(
+          ai3dServiceConfig = cleared,
+          ai3dRequest = it.ai3dRequest.copy(backendProxyUrl = ""),
+          ai3dStatus = Ai3DJobStatus(),
+        )
+      }
+      showStatus("Cleared saved AI 3D credentials")
+    }
   }
 
   fun setAi3DReferenceImage(uri: Uri) {
@@ -3261,11 +3382,22 @@ class StudioViewModel : ViewModel() {
       val recovery = withContext(Dispatchers.IO) { ProjectRecoveryManager.checkRecoverySnapshot(appCtx) }
       val versions = withContext(Dispatchers.IO) { ProjectRecoveryManager.listVersions(appCtx) }
       val usage = withContext(Dispatchers.IO) { ProjectRecoveryManager.computeStorageUsage(appCtx) }
+      val ai3dCfg = withContext(Dispatchers.IO) { Ai3DGeneratorEngine.loadConfig(appCtx) }
+      val hwProfile = withContext(Dispatchers.IO) { com.example.engine.device.DeviceCapabilityEngine.detect(appCtx) }
       _uiState.update {
+        val nextAdaptive = com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+          hardware = hwProfile,
+          preset = it.settings.qualityPreset,
+          measuredFps = it.renderFps.takeIf { f -> f > 0 } ?: 60,
+        )
         it.copy(
           pendingRecoverySnapshot = recovery,
           projectVersions = versions,
           storageSummary = usage,
+          ai3dServiceConfig = ai3dCfg,
+          ai3dRequest = it.ai3dRequest.copy(backendProxyUrl = ai3dCfg.backendProxyUrl),
+          deviceHardwareProfile = hwProfile,
+          adaptivePerformanceProfile = nextAdaptive,
         )
       }
       restartAutoSaveLoop(appCtx)
@@ -3654,6 +3786,523 @@ class StudioViewModel : ViewModel() {
     }
   }
 
+  // ==================== STEP 24–27 WORKSPACE, MULTI-EDITOR & DESKTOP MODE ====================
+
+  fun selectWorkspace(workspace: com.example.engine.workspace.WorkspaceType, isWideScreen: Boolean = false) {
+    _uiState.update { st ->
+      val cfg = st.workspaceConfigs[workspace] ?: com.example.engine.workspace.WorkspaceManager.defaultConfig(workspace, isWideScreen)
+      val nextInspectorTab = when (workspace) {
+        com.example.engine.workspace.WorkspaceType.LAYOUT -> InspectorTab.OUTLINER
+        com.example.engine.workspace.WorkspaceType.MODELING -> InspectorTab.EDIT
+        com.example.engine.workspace.WorkspaceType.SCULPTING -> InspectorTab.SCULPT
+        com.example.engine.workspace.WorkspaceType.UV_EDITING -> InspectorTab.MATERIAL
+        com.example.engine.workspace.WorkspaceType.SHADING -> InspectorTab.MATERIAL
+        com.example.engine.workspace.WorkspaceType.ANIMATION -> InspectorTab.ANIMATION
+        com.example.engine.workspace.WorkspaceType.RIGGING -> InspectorTab.RIG
+        com.example.engine.workspace.WorkspaceType.RENDERING -> InspectorTab.CAMERA_LIGHT
+        com.example.engine.workspace.WorkspaceType.COMPOSITING -> InspectorTab.CAMERA_LIGHT
+        com.example.engine.workspace.WorkspaceType.VIDEO_EDITING -> InspectorTab.ANIMATION
+      }
+      val nextSculpt = if (workspace == com.example.engine.workspace.WorkspaceType.SCULPTING) {
+        st.sculptSettings.copy(enabled = true)
+      } else {
+        st.sculptSettings.copy(enabled = false)
+      }
+      val nextSelMode = if (workspace == com.example.engine.workspace.WorkspaceType.MODELING && st.selectionMode == SelectionMode.OBJECT) {
+        SelectionMode.FACE
+      } else {
+        st.selectionMode
+      }
+      st.copy(
+        activeWorkspace = workspace,
+        workspaceConfigs = st.workspaceConfigs + (workspace to cfg),
+        settings = st.settings.copy(shadingMode = cfg.shadingMode),
+        inspectorTab = nextInspectorTab,
+        isTimelineOpen = cfg.showBottomTimeline || st.isTimelineOpen && workspace == com.example.engine.workspace.WorkspaceType.ANIMATION,
+        sculptSettings = nextSculpt,
+        selectionMode = nextSelMode,
+        statusBanner = "Workspace: ${workspace.label}",
+      )
+    }
+    showStatus("Workspace: ${workspace.label}")
+  }
+
+  fun updateActiveWorkspaceConfig(transform: (com.example.engine.workspace.WorkspaceLayoutConfig) -> com.example.engine.workspace.WorkspaceLayoutConfig) {
+    _uiState.update { st ->
+      val current = st.activeWorkspaceConfig
+      val updated = transform(current)
+      st.copy(workspaceConfigs = st.workspaceConfigs + (st.activeWorkspace to updated))
+    }
+  }
+
+  fun setWorkspacePrimaryEditor(editor: com.example.engine.workspace.EditorType) =
+    updateActiveWorkspaceConfig { it.copy(primaryEditor = editor) }
+
+  fun setWorkspaceSecondaryEditor(editor: com.example.engine.workspace.EditorType?) =
+    updateActiveWorkspaceConfig { it.copy(secondaryEditor = editor, secondaryCollapsed = false, maximizedEditor = null) }
+
+  fun setWorkspaceSplitOrientation(orientation: com.example.engine.workspace.SplitOrientation) =
+    updateActiveWorkspaceConfig { it.copy(splitOrientation = orientation) }
+
+  fun setWorkspaceSplitFraction(fraction: Float) =
+    updateActiveWorkspaceConfig { it.copy(splitFraction = fraction.coerceIn(0.22f, 0.78f)) }
+
+  fun toggleWorkspaceSecondaryCollapsed() =
+    updateActiveWorkspaceConfig { it.copy(secondaryCollapsed = !it.secondaryCollapsed) }
+
+  fun toggleMaximizeEditor(editor: com.example.engine.workspace.EditorType) =
+    updateActiveWorkspaceConfig {
+      it.copy(maximizedEditor = if (it.maximizedEditor == editor) null else editor)
+    }
+
+  fun setWorkspacePropertiesSubTab(tab: com.example.engine.workspace.PropertiesSubTab) =
+    updateActiveWorkspaceConfig { it.copy(propertiesSubTab = tab) }
+
+  fun setWorkspacePanelVisibility(leftToolbar: Boolean? = null, rightPanel: Boolean? = null, bottomTimeline: Boolean? = null) {
+    _uiState.update { st ->
+      val cfg = st.activeWorkspaceConfig
+      val nextCfg = cfg.copy(
+        leftToolbarVisible = leftToolbar ?: cfg.leftToolbarVisible,
+        rightPanelVisible = rightPanel ?: cfg.rightPanelVisible,
+        showBottomTimeline = bottomTimeline ?: cfg.showBottomTimeline,
+      )
+      st.copy(
+        workspaceConfigs = st.workspaceConfigs + (st.activeWorkspace to nextCfg),
+        isInspectorOpen = rightPanel ?: st.isInspectorOpen,
+        isTimelineOpen = bottomTimeline ?: st.isTimelineOpen,
+      )
+    }
+  }
+
+  fun setRightPanelWidthDp(widthDp: Float) =
+    updateActiveWorkspaceConfig { it.copy(rightPanelWidthDp = widthDp.coerceIn(190f, 440f)) }
+
+  fun loadWorkspaceLayouts(context: Context, isWideScreen: Boolean) {
+    val (active, configs) = com.example.engine.workspace.WorkspaceManager.loadFromStorage(context, isWideScreen)
+    val names = com.example.engine.workspace.WorkspaceManager.listNamedLayouts(context)
+    _uiState.update { it.copy(activeWorkspace = active, workspaceConfigs = configs, savedLayoutNames = names) }
+  }
+
+  fun saveWorkspaceLayouts(context: Context) {
+    val st = _uiState.value
+    val ok = com.example.engine.workspace.WorkspaceManager.saveToStorage(context, st.activeWorkspace, st.workspaceConfigs)
+    showStatus(if (ok) "Workspace layout saved" else "Failed to save layout")
+  }
+
+  fun saveNamedWorkspaceLayout(context: Context, name: String) {
+    val clean = name.trim().ifBlank { "Custom Layout" }
+    val st = _uiState.value
+    val ok = com.example.engine.workspace.WorkspaceManager.saveNamedLayout(context, clean, st.activeWorkspace, st.workspaceConfigs)
+    val names = com.example.engine.workspace.WorkspaceManager.listNamedLayouts(context)
+    _uiState.update { it.copy(savedLayoutNames = names, showSaveLayoutDialog = false) }
+    showStatus(if (ok) "Saved layout \"$clean\"" else "Could not save layout")
+  }
+
+  fun loadNamedWorkspaceLayout(context: Context, name: String, isWideScreen: Boolean) {
+    val loaded = com.example.engine.workspace.WorkspaceManager.loadNamedLayout(context, name, isWideScreen)
+    if (loaded != null) {
+      val (active, configs) = loaded
+      _uiState.update { it.copy(activeWorkspace = active, workspaceConfigs = configs) }
+      showStatus("Restored layout \"$name\"")
+    } else {
+      showStatus("Layout \"$name\" could not be loaded")
+    }
+  }
+
+  fun deleteNamedWorkspaceLayout(context: Context, name: String) {
+    com.example.engine.workspace.WorkspaceManager.deleteNamedLayout(context, name)
+    _uiState.update { it.copy(savedLayoutNames = com.example.engine.workspace.WorkspaceManager.listNamedLayouts(context)) }
+    showStatus("Deleted layout \"$name\"")
+  }
+
+  fun resetWorkspaceLayout(context: Context, isWideScreen: Boolean) {
+    val st = _uiState.value
+    val def = com.example.engine.workspace.WorkspaceManager.defaultConfig(st.activeWorkspace, isWideScreen)
+    val nextConfigs = st.workspaceConfigs + (st.activeWorkspace to def)
+    com.example.engine.workspace.WorkspaceManager.saveToStorage(context, st.activeWorkspace, nextConfigs)
+    _uiState.update {
+      it.copy(
+        workspaceConfigs = nextConfigs,
+        settings = it.settings.copy(shadingMode = def.shadingMode),
+        isTimelineOpen = def.showBottomTimeline,
+      )
+    }
+    showStatus("Reset ${st.activeWorkspace.label} layout")
+  }
+
+  fun setShowSaveLayoutDialog(show: Boolean) = _uiState.update { it.copy(showSaveLayoutDialog = show) }
+  fun setShowCommandSearchDialog(show: Boolean) = _uiState.update { it.copy(showCommandSearchDialog = show) }
+  fun setContextMenuAt(pos: Pair<Float, Float>?) = _uiState.update { it.copy(showContextMenuAt = pos) }
+
+  // Viewport / Desktop Mode Controls
+  fun setInterfaceMode(mode: com.example.engine.scene.InterfaceMode) {
+    _uiState.update { it.copy(settings = it.settings.copy(interfaceMode = mode)) }
+    showStatus("Interface: ${mode.label}")
+  }
+
+  fun setAutoRotateLandscape(enabled: Boolean) {
+    _uiState.update { it.copy(settings = it.settings.copy(autoRotateLandscapeInDesktop = enabled)) }
+  }
+
+  fun toggleViewportProjection() {
+    _uiState.update { st ->
+      val next = if (st.settings.viewportProjection == com.example.engine.scene.ViewportProjectionMode.PERSPECTIVE) {
+        com.example.engine.scene.ViewportProjectionMode.ORTHOGRAPHIC
+      } else {
+        com.example.engine.scene.ViewportProjectionMode.PERSPECTIVE
+      }
+      st.copy(settings = st.settings.copy(viewportProjection = next), statusBanner = "${next.label} View")
+    }
+    showStatus("${_uiState.value.settings.viewportProjection.label} View")
+  }
+
+  fun setTransformSpace(space: com.example.engine.scene.TransformSpace) {
+    _uiState.update { it.copy(settings = it.settings.copy(transformSpace = space)) }
+    showStatus("Transform Space: ${space.label}")
+  }
+
+  fun setSnapMode(mode: com.example.engine.scene.SnapMode) {
+    _uiState.update {
+      it.copy(settings = it.settings.copy(snapMode = mode, snapToGrid = mode != com.example.engine.scene.SnapMode.OFF))
+    }
+    showStatus("Snap: ${mode.label}")
+  }
+
+  fun toggleBoxSelectMode() {
+    _uiState.update { it.copy(isBoxSelectActive = !it.isBoxSelectActive, boxSelectRect = null) }
+    showStatus(if (_uiState.value.isBoxSelectActive) "Box Select: Drag in viewport" else "Box Select off")
+  }
+
+  fun setBoxSelectRect(rect: FloatArray?) = _uiState.update { it.copy(boxSelectRect = rect) }
+
+  fun selectObjectsInBox(ids: Set<String>) {
+    _uiState.update {
+      it.copy(
+        selectedObjectIds = ids,
+        selectedObjectId = ids.firstOrNull(),
+        isBoxSelectActive = false,
+        boxSelectRect = null,
+      )
+    }
+    showStatus(if (ids.isEmpty()) "No objects in box" else "Selected ${ids.size} object(s)")
+  }
+
+  fun deselectAll() {
+    _uiState.update {
+      it.copy(
+        selectedObjectId = null,
+        selectedObjectIds = emptySet(),
+        selectedVertices = emptySet(),
+        selectedEdges = emptySet(),
+        selectedFaces = emptySet(),
+      )
+    }
+    showStatus("Deselected all")
+  }
+
+  fun toggleObjectInMultiSelection(objectId: String?) {
+    if (objectId == null) { deselectAll(); return }
+    _uiState.update { st ->
+      val next = if (objectId in st.selectedObjectIds) st.selectedObjectIds - objectId else st.selectedObjectIds + objectId
+      st.copy(selectedObjectIds = next, selectedObjectId = next.lastOrNull())
+    }
+  }
+
+  fun resetCursor3D() {
+    _uiState.update { it.copy(settings = it.settings.copy(cursor3DPos = Vec3.ZERO)) }
+    showStatus("3D Cursor reset to origin")
+  }
+
+  fun setCursor3DToSelected() {
+    val obj = _uiState.value.selectedObject ?: return
+    _uiState.update { it.copy(settings = it.settings.copy(cursor3DPos = obj.transform.position)) }
+    showStatus("3D Cursor snapped to ${obj.name}")
+  }
+
+  fun toggleTabEditMode() {
+    val cur = _uiState.value.selectionMode
+    val next = if (cur == SelectionMode.OBJECT) SelectionMode.FACE else SelectionMode.OBJECT
+    setSelectionMode(next)
+    showStatus(if (next == SelectionMode.OBJECT) "Object Mode" else "Edit Mode (Face)")
+  }
+
+  fun deleteSelectedObjectShortcut() {
+    val ids = _uiState.value.selectedObjectIds.ifEmpty { setOfNotNull(_uiState.value.selectedObjectId) }
+    if (ids.isEmpty()) return
+    pushUndoSnapshot(_uiState.value.sceneData)
+    _uiState.update { st ->
+      val removeSet = ids.flatMap { st.sceneData.subtreeIds(it) }.toSet()
+      val nextObjs = st.sceneData.objects.filterNot { it.id in removeSet }
+      st.copy(
+        sceneData = st.sceneData.copy(objects = nextObjs),
+        selectedObjectId = null,
+        selectedObjectIds = emptySet(),
+        hasUnsavedChanges = true,
+      )
+    }
+    showStatus("Deleted ${ids.size} object(s) (Ctrl+Z to undo)")
+  }
+
+  // Outliner Enhancements
+  fun toggleObjectHideFromRender(objectId: String) {
+    pushUndoSnapshot(_uiState.value.sceneData)
+    _uiState.update { st ->
+      st.copy(
+        sceneData = SceneManager.toggleObjectHideFromRender(st.sceneData, objectId),
+        hasUnsavedChanges = true,
+      )
+    }
+  }
+
+  fun toggleCollectionExpanded(collectionId: String) {
+    _uiState.update { st ->
+      val nextSlots = st.sceneSlots.map { slot ->
+        if (slot.id != st.activeSceneId) slot
+        else slot.copy(collections = slot.collections.map { if (it.id == collectionId) it.copy(expanded = !it.expanded) else it })
+      }
+      st.copy(sceneSlots = nextSlots)
+    }
+  }
+
+  fun createNestedCollection(parentCollectionId: String? = null, name: String? = null) {
+    _uiState.update { st ->
+      val slot = st.activeSceneSlot ?: return@update st
+      val nextIdx = slot.collections.size + 1
+      val newCol = SceneCollection(
+        name = name?.trim()?.ifBlank { "Collection $nextIdx" } ?: "Collection $nextIdx",
+        parentCollectionId = parentCollectionId,
+      )
+      val nextSlots = st.sceneSlots.map {
+        if (it.id == slot.id) it.copy(collections = it.collections + newCol) else it
+      }
+      st.copy(sceneSlots = nextSlots, hasUnsavedChanges = true)
+    }
+    showStatus(if (parentCollectionId != null) "Created sub-collection" else "Created collection")
+  }
+
+  // Real Mesh Modifiers
+  fun setPendingModifierAxis(axis: com.example.engine.modeling.MirrorAxis) =
+    _uiState.update { it.copy(pendingModifierAxis = axis) }
+
+  fun applyModifier(kind: com.example.engine.modeling.ModifierKind) {
+    val obj = _uiState.value.selectedObject
+    if (obj == null || obj.type != ObjectType.MESH) {
+      showStatus("Select a mesh object first")
+      return
+    }
+    val params = com.example.engine.modeling.ModifierParams(mirrorAxis = _uiState.value.pendingModifierAxis)
+    val res = com.example.engine.modeling.MeshModifiers.apply(obj, kind, params)
+    res.onSuccess { updated ->
+      pushUndoSnapshot(_uiState.value.sceneData)
+      _uiState.update { st ->
+        st.copy(
+          sceneData = st.sceneData.copy(objects = st.sceneData.objects.map { if (it.id == updated.id) updated else it }),
+          hasUnsavedChanges = true,
+        )
+      }
+      showStatus("Applied ${kind.label} (${updated.triangleCount} tris)")
+    }.onFailure { err ->
+      showStatus(err.message ?: "Modifier failed")
+    }
+  }
+
+  // Real UV Editing transforms on selected mesh
+  fun transformSelectedUvs(op: String) {
+    val obj = _uiState.value.selectedObject
+    if (obj == null || obj.type != ObjectType.MESH || obj.primitives.isEmpty()) {
+      showStatus("Select a mesh to edit UVs")
+      return
+    }
+    pushUndoSnapshot(_uiState.value.sceneData)
+    val updatedPrims = obj.primitives.map { prim ->
+      val vCount = prim.vertexCount
+      val srcUv = prim.uvs
+      val uv = if (srcUv != null && srcUv.size >= vCount * 2) srcUv.copyOf() else FloatArray(vCount * 2)
+      when (op) {
+        "BOX_PROJECT" -> {
+          for (i in 0 until vCount) {
+            val px = prim.positions.getOrElse(i * 3) { 0f }
+            val py = prim.positions.getOrElse(i * 3 + 1) { 0f }
+            val pz = prim.positions.getOrElse(i * 3 + 2) { 0f }
+            val nx = kotlin.math.abs(prim.normals.getOrElse(i * 3) { 0f })
+            val ny = kotlin.math.abs(prim.normals.getOrElse(i * 3 + 1) { 1f })
+            val nz = kotlin.math.abs(prim.normals.getOrElse(i * 3 + 2) { 0f })
+            when {
+              ny >= nx && ny >= nz -> { uv[i * 2] = px * 0.5f + 0.5f; uv[i * 2 + 1] = pz * 0.5f + 0.5f }
+              nx >= nz -> { uv[i * 2] = pz * 0.5f + 0.5f; uv[i * 2 + 1] = py * 0.5f + 0.5f }
+              else -> { uv[i * 2] = px * 0.5f + 0.5f; uv[i * 2 + 1] = py * 0.5f + 0.5f }
+            }
+          }
+        }
+        "ROTATE_90" -> {
+          for (i in 0 until vCount) {
+            val u = uv[i * 2] - 0.5f
+            val v = uv[i * 2 + 1] - 0.5f
+            uv[i * 2] = -v + 0.5f
+            uv[i * 2 + 1] = u + 0.5f
+          }
+        }
+        "FLIP_U" -> {
+          for (i in 0 until vCount) uv[i * 2] = 1f - uv[i * 2]
+        }
+        "FLIP_V" -> {
+          for (i in 0 until vCount) uv[i * 2 + 1] = 1f - uv[i * 2 + 1]
+        }
+        "SCALE_UP" -> {
+          for (i in 0 until vCount) {
+            uv[i * 2] = (uv[i * 2] - 0.5f) * 1.25f + 0.5f
+            uv[i * 2 + 1] = (uv[i * 2 + 1] - 0.5f) * 1.25f + 0.5f
+          }
+        }
+        "SCALE_DOWN" -> {
+          for (i in 0 until vCount) {
+            uv[i * 2] = (uv[i * 2] - 0.5f) * 0.8f + 0.5f
+            uv[i * 2 + 1] = (uv[i * 2 + 1] - 0.5f) * 0.8f + 0.5f
+          }
+        }
+      }
+      prim.copy(id = "${prim.id}_uv_${System.nanoTime() and 0xFFFF}", uvs = uv)
+    }
+    _uiState.update { st ->
+      st.copy(
+        sceneData = st.sceneData.copy(objects = st.sceneData.objects.map { if (it.id == obj.id) it.copy(primitives = updatedPrims) else it }),
+        hasUnsavedChanges = true,
+      )
+    }
+    showStatus("UV updated: $op")
+  }
+
+  // Real Image Import as Editable Plane / Modeling Reference (using existing ImageImportEngine)
+  fun importImageFromUri(context: Context, uri: Uri, mode: com.example.engine.scene.ImageImportMode) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      showStatus("Importing ${mode.label}…")
+      val result = withContext(Dispatchers.IO) {
+        com.example.engine.universal.ImageImportEngine.importFromUri(
+          context = appCtx,
+          uri = uri,
+          options = com.example.engine.universal.ImageImportOptions(
+            mode = mode,
+            opacity = if (mode == com.example.engine.scene.ImageImportMode.REFERENCE) 0.75f else 1.0f,
+          ),
+        )
+      }
+      when (result) {
+        is com.example.engine.universal.ImageImportResult.Success -> {
+          pushUndoSnapshot(_uiState.value.sceneData)
+          _uiState.update { st ->
+            val sd = st.sceneData
+            st.copy(
+              sceneData = sd.copy(
+                objects = sd.objects + result.sceneObject,
+                materials = sd.materials + (result.material.id to result.material),
+                textures = sd.textures + (result.texture.id to result.texture),
+              ),
+              selectedObjectId = result.sceneObject.id,
+              selectedObjectIds = setOf(result.sceneObject.id),
+              activeMaterialId = result.material.id,
+              hasUnsavedChanges = true,
+            )
+          }
+          showStatus("Imported ${mode.label}: ${result.fileName} (${result.decodedWidth}×${result.decodedHeight})")
+        }
+        is com.example.engine.universal.ImageImportResult.Error -> {
+          _uiState.update { it.copy(errorDialogMessage = result.message) }
+        }
+      }
+    }
+  }
+
+  fun updateSelectedImagePlaneOpacity(opacity: Float) {
+    val obj = _uiState.value.selectedObject ?: return
+    val ip = obj.imagePlaneSettings ?: return
+    val safeOpacity = opacity.coerceIn(0.05f, 1.0f)
+    val matId = obj.materialId
+    _uiState.update { st ->
+      val sd = st.sceneData
+      val nextMats = if (matId != null && sd.materials.containsKey(matId)) {
+        val m = sd.materials.getValue(matId)
+        val c = m.baseColor.copyOf().also { if (it.size >= 4) it[3] = safeOpacity }
+        sd.materials + (matId to m.copy(baseColor = c, alphaMode = if (safeOpacity < 0.99f || ip.hasAlpha) AlphaMode.BLEND else AlphaMode.OPAQUE))
+      } else sd.materials
+      val nextObjs = sd.objects.map {
+        if (it.id == obj.id) it.copy(imagePlaneSettings = ip.copy(opacity = safeOpacity)) else it
+      }
+      st.copy(sceneData = sd.copy(objects = nextObjs, materials = nextMats), hasUnsavedChanges = true)
+    }
+  }
+
+  fun setQualityPreset(preset: com.example.engine.device.QualityPreset) {
+    _uiState.update { st ->
+      val nextSettings = st.settings.copy(qualityPreset = preset)
+      val nextAdaptive = com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+        hardware = st.deviceHardwareProfile,
+        preset = preset,
+        measuredFps = st.renderFps.takeIf { it > 0 } ?: 60,
+      )
+      st.copy(settings = nextSettings, adaptivePerformanceProfile = nextAdaptive)
+    }
+    showStatus("Quality: ${preset.label}")
+  }
+
+  fun setAdaptivePerformanceEnabled(enabled: Boolean) {
+    _uiState.update { st ->
+      val nextSettings = st.settings.copy(adaptivePerformanceEnabled = enabled)
+      val nextAdaptive = com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+        hardware = st.deviceHardwareProfile,
+        preset = st.settings.qualityPreset,
+        thermalOverride = if (enabled) null else com.example.engine.device.ThermalLevel.NONE,
+        memoryCritical = if (enabled) com.example.engine.device.AdaptivePerformanceEngine.isMemoryPressureActive() else false,
+        measuredFps = if (enabled) (st.renderFps.takeIf { it > 0 } ?: 60) else 60,
+      )
+      st.copy(settings = nextSettings, adaptivePerformanceProfile = nextAdaptive)
+    }
+  }
+
+  fun refreshDeviceDiagnostics(context: Context) {
+    val appCtx = context.applicationContext
+    viewModelScope.launch {
+      val hw = withContext(Dispatchers.IO) { com.example.engine.device.DeviceCapabilityEngine.detect(appCtx) }
+      _uiState.update { st ->
+        st.copy(
+          deviceHardwareProfile = hw,
+          adaptivePerformanceProfile = com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+            hardware = hw,
+            preset = st.settings.qualityPreset,
+            measuredFps = st.renderFps.takeIf { it > 0 } ?: 60,
+          ),
+        )
+      }
+      showStatus("Device diagnostics refreshed")
+    }
+  }
+
+  private fun recomputeAdaptiveProfile(
+    memoryCritical: Boolean = com.example.engine.device.AdaptivePerformanceEngine.isMemoryPressureActive(),
+    measuredFps: Int? = null,
+  ) {
+    _uiState.update { st ->
+      val fps = measuredFps ?: st.renderFps.takeIf { it > 0 } ?: 60
+      val nextAdaptive = if (st.settings.adaptivePerformanceEnabled) {
+        com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+          hardware = st.deviceHardwareProfile,
+          preset = st.settings.qualityPreset,
+          memoryCritical = memoryCritical,
+          measuredFps = fps,
+        )
+      } else {
+        com.example.engine.device.AdaptivePerformanceEngine.computeProfile(
+          hardware = st.deviceHardwareProfile,
+          preset = st.settings.qualityPreset,
+          thermalOverride = com.example.engine.device.ThermalLevel.NONE,
+          memoryCritical = false,
+          measuredFps = 60,
+        )
+      }
+      st.copy(adaptivePerformanceProfile = nextAdaptive)
+    }
+  }
+
   override fun onCleared() {
     autoSaveJob?.cancel()
     playbackJob?.cancel()
@@ -3673,6 +4322,12 @@ class StudioViewModel : ViewModel() {
     exportCancelled.set(true)
     renderJob?.cancel()
     exportJob?.cancel()
+    com.example.engine.diagnostics.MemoryPressureMonitor.unregister(memoryPressureListener)
+    com.example.engine.device.DeviceCapabilityEngine.unregisterListener(deviceProfileListener)
+    undoStack.clear()
+    redoStack.clear()
+    nodeBaseMeshes.clear()
+    compSourceBitmap = null
     super.onCleared()
   }
 }

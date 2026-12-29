@@ -20,6 +20,7 @@ data class SceneCollection(
   val visible: Boolean = true,
   val locked: Boolean = false,
   val expanded: Boolean = true,
+  val parentCollectionId: String? = null,
   val objectIds: Set<String> = emptySet(),
 )
 
@@ -80,6 +81,13 @@ object SceneManager {
     scene.copy(
       objects = scene.objects.map { obj ->
         if (obj.id == objectId) obj.copy(locked = !obj.locked) else obj
+      }
+    )
+
+  fun toggleObjectHideFromRender(scene: SceneData, objectId: String): SceneData =
+    scene.copy(
+      objects = scene.objects.map { obj ->
+        if (obj.id == objectId) obj.copy(hideFromRender = !obj.hideFromRender) else obj
       }
     )
 
@@ -216,6 +224,7 @@ object SceneManager {
                 put("visible", c.visible)
                 put("locked", c.locked)
                 put("expanded", c.expanded)
+                put("parentCollectionId", c.parentCollectionId ?: JSONObject.NULL)
                 val ids = JSONArray()
                 c.objectIds.forEach { ids.put(it) }
                 put("objectIds", ids)
@@ -251,6 +260,7 @@ object SceneManager {
             visible = co.optBoolean("visible", true),
             locked = co.optBoolean("locked", false),
             expanded = co.optBoolean("expanded", true),
+            parentCollectionId = co.optString("parentCollectionId").takeIf { it.isNotBlank() && it != "null" },
             objectIds = ids,
           )
         }
@@ -344,11 +354,32 @@ object SceneManager {
           put("rot", encodeVec3(obj.transform.rotationDeg))
           put("scale", encodeVec3(obj.transform.scale))
           put("visible", obj.visible); put("locked", obj.locked)
+          put("hideFromRender", obj.hideFromRender)
           put("isImported", obj.isImported)
           put("sourceFileName", obj.sourceFileName ?: JSONObject.NULL)
           put("primitiveKind", obj.primitiveKind?.name ?: JSONObject.NULL)
           put("materialId", obj.materialId ?: JSONObject.NULL)
           put("skinId", obj.skinId ?: JSONObject.NULL)
+          obj.imagePlaneSettings?.let { ip ->
+            put(
+              "imagePlane",
+              JSONObject().apply {
+                put("mode", ip.mode.name)
+                put("sourceName", ip.sourceName)
+                put("mimeType", ip.mimeType)
+                put("originalWidth", ip.originalWidth)
+                put("originalHeight", ip.originalHeight)
+                put("decodedWidth", ip.decodedWidth)
+                put("decodedHeight", ip.decodedHeight)
+                put("maxResolution", ip.maxResolution)
+                put("sourceUriString", ip.sourceUriString ?: JSONObject.NULL)
+                put("opacity", ip.opacity.toDouble())
+                put("preserveAspectRatio", ip.preserveAspectRatio)
+                put("doubleSided", ip.doubleSided)
+                put("hasAlpha", ip.hasAlpha)
+              }
+            )
+          }
 
           obj.cameraSettings?.let { c ->
             put(
@@ -576,6 +607,7 @@ object SceneManager {
           primitives = prims,
           visible = jo.optBoolean("visible", true),
           locked = jo.optBoolean("locked", false),
+          hideFromRender = jo.optBoolean("hideFromRender", false),
           isImported = jo.optBoolean("isImported", false),
           sourceFileName = jo.optString("sourceFileName").takeIf { it.isNotBlank() && it != "null" },
           primitiveKind = jo.optString("primitiveKind").takeIf { it.isNotBlank() && it != "null" }?.let { runCatching { PrimitiveKind.valueOf(it) }.getOrNull() },
@@ -583,6 +615,23 @@ object SceneManager {
           skinId = jo.optString("skinId").takeIf { it.isNotBlank() && it != "null" },
           cameraSettings = cam,
           lightSettings = light,
+          imagePlaneSettings = jo.optJSONObject("imagePlane")?.let { ip ->
+            ImagePlaneSettings(
+              mode = runCatching { ImageImportMode.valueOf(ip.optString("mode")) }.getOrDefault(ImageImportMode.PLANE),
+              sourceName = ip.optString("sourceName", ""),
+              mimeType = ip.optString("mimeType", "image/png"),
+              originalWidth = ip.optInt("originalWidth", 1).coerceAtLeast(1),
+              originalHeight = ip.optInt("originalHeight", 1).coerceAtLeast(1),
+              decodedWidth = ip.optInt("decodedWidth", 1).coerceAtLeast(1),
+              decodedHeight = ip.optInt("decodedHeight", 1).coerceAtLeast(1),
+              maxResolution = ip.optInt("maxResolution", 2048).coerceIn(128, 4096),
+              sourceUriString = ip.optString("sourceUriString").takeIf { it.isNotBlank() && it != "null" },
+              opacity = ip.optDouble("opacity", 1.0).toFloat().coerceIn(0.05f, 1f),
+              preserveAspectRatio = ip.optBoolean("preserveAspectRatio", true),
+              doubleSided = ip.optBoolean("doubleSided", true),
+              hasAlpha = ip.optBoolean("hasAlpha", false),
+            )
+          },
         )
       )
     }

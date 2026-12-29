@@ -1,6 +1,10 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -10,9 +14,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -21,6 +28,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,11 +38,27 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,8 +66,15 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.engine.gl.ViewportSurface
 import com.example.engine.gltf.GltfLoader
 import com.example.engine.universal.ModelFormat
+import com.example.engine.scene.CameraPreset
 import com.example.engine.scene.GizmoAxis
+import com.example.engine.scene.ImageImportMode
+import com.example.engine.scene.InterfaceMode
+import com.example.engine.scene.PrimitiveKind
 import com.example.engine.scene.SelectionMode
+import com.example.engine.scene.TransformTool
+import com.example.engine.workspace.EditorType
+import com.example.engine.workspace.WorkspaceType
 import com.example.ui.components.AddMeshSheet
 import com.example.ui.components.BottomTimelinePanel
 import com.example.ui.components.ImportErrorDialog
@@ -74,17 +105,33 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ui.components.AiConnectHubSheet
+import com.example.ui.components.CommandSearchDialog
+import com.example.ui.components.DesktopMenuAndWorkspaceBar
+import com.example.ui.components.EditorSplitContainer
+import com.example.ui.components.EmbeddedGraphEditor
+import com.example.ui.components.EmbeddedImageEditor
+import com.example.ui.components.EmbeddedOutlinerEditor
+import com.example.ui.components.EmbeddedPropertiesEditor
+import com.example.ui.components.EmbeddedShaderOrNodeEditor
+import com.example.ui.components.EmbeddedUvEditor
+import com.example.ui.components.EmbeddedVideoSequencer
 import com.example.ui.components.MotionCaptureSheet
 import com.example.ui.components.ProjectRecoverySheet
 import com.example.ui.components.RecoveryPromptDialog
+import com.example.ui.components.SaveRestoreLayoutDialog
+import com.example.ui.components.StudioCommandItem
 import com.example.ui.components.UniversalImportExportSheet
+import com.example.ui.components.ViewportContextMenuDialog
+import com.example.ui.components.ViewportHeaderStrip
 import com.example.ui.components.ViewportStatsOverlay
 import com.example.ui.viewmodel.AiConnectViewModel
 import com.example.ui.theme.AxisBlue
 import com.example.ui.theme.AxisGreen
 import com.example.ui.theme.AxisRed
+import com.example.ui.theme.StudioBg
 import com.example.ui.theme.StudioBgDeep
 import com.example.ui.theme.StudioBorder
+import com.example.ui.theme.StudioCyan
 import com.example.ui.theme.StudioGold
 import com.example.ui.theme.StudioMonoStyle
 import com.example.ui.theme.StudioOrange
@@ -125,7 +172,9 @@ fun StudioScreen(
           treeUri,
           android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
         )
-      } catch (_: Exception) {}
+      } catch (e: Exception) {
+        android.util.Log.w("StudioScreen", "Persistable URI grant not available for folder", e)
+      }
       viewModel.setImportDependencyFolder(treeUri)
     }
   }
@@ -147,6 +196,16 @@ fun StudioScreen(
     contract = ActivityResultContracts.PickVisualMedia(),
   ) { uri ->
     if (uri != null) viewModel.importTextureForMaterial(context, uri, isNormalMap = true)
+  }
+  val imagePlanePicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) viewModel.importImageFromUri(context, uri, ImageImportMode.PLANE)
+  }
+  val refImagePicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.PickVisualMedia(),
+  ) { uri ->
+    if (uri != null) viewModel.importImageFromUri(context, uri, ImageImportMode.REFERENCE)
   }
   val audioTrackPicker = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
@@ -201,6 +260,9 @@ fun StudioScreen(
   val lifecycleOwner = LocalLifecycleOwner.current
   LaunchedEffect(Unit) {
     viewModel.initializeSessionStorage(context)
+    val cfg = context.resources.configuration
+    val startWide = cfg.screenWidthDp >= 700 || cfg.screenWidthDp > cfg.screenHeightDp
+    viewModel.loadWorkspaceLayouts(context, startWide)
   }
   DisposableEffect(lifecycleOwner, context) {
     val obs = LifecycleEventObserver { _, event ->
@@ -216,7 +278,11 @@ fun StudioScreen(
   val legacyWritePermLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission(),
   ) { granted ->
-    if (granted) pendingLegacySaveAction.value?.invoke()
+    if (granted) {
+      pendingLegacySaveAction.value?.invoke()
+    } else {
+      viewModel.showStatus("Storage permission denied. Allow storage access to save media on Android 9 and lower.")
+    }
     pendingLegacySaveAction.value = null
   }
   val runWithStorageSave: (() -> Unit) -> Unit = { action ->
@@ -236,9 +302,59 @@ fun StudioScreen(
     }
   }
 
+  val launchImagePlanePicker: () -> Unit = {
+    imagePlanePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+  }
+  val launchRefImagePicker: () -> Unit = {
+    refImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+  }
+  val launchBaseTexPicker: () -> Unit = {
+    baseTexturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+  }
+  val launchNormalTexPicker: () -> Unit = {
+    normalMapPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+  }
+
+  BackHandler(enabled = state.showCommandSearchDialog) {
+    viewModel.setShowCommandSearchDialog(false)
+  }
+  BackHandler(enabled = state.showSaveLayoutDialog) {
+    viewModel.setShowSaveLayoutDialog(false)
+  }
+  BackHandler(enabled = state.showContextMenuAt != null) {
+    viewModel.setContextMenuAt(null)
+  }
   BackHandler(enabled = state.isInspectorOpen) {
     viewModel.toggleInspector(open = false)
   }
+
+  // Optional user-controlled landscape orientation for explicit Desktop Mode only
+  val forceDesktopLandscape = state.settings.autoRotateLandscapeInDesktop && state.settings.interfaceMode == InterfaceMode.DESKTOP
+  DisposableEffect(forceDesktopLandscape, context) {
+    val activity = context.findActivity()
+    if (forceDesktopLandscape) {
+      activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    } else {
+      activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+    onDispose {
+      if (forceDesktopLandscape) {
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+      }
+    }
+  }
+
+  val rootFocusRequester = remember { FocusRequester() }
+  val density = LocalDensity.current
+  val modalTextInputActive = state.showRenameProjectDialog ||
+    state.showCommandSearchDialog ||
+    state.showSaveLayoutDialog ||
+    state.showAi3DGenerator ||
+    aiHubState.isOpen ||
+    state.showSettingsSheet ||
+    state.showSceneManager ||
+    state.showRecoverySheet ||
+    state.showImportExportSheet
 
   val subSelectionCount = when (state.selectionMode) {
     SelectionMode.VERTEX -> state.selectedVertices.size
@@ -250,29 +366,149 @@ fun StudioScreen(
   BoxWithConstraints(
     modifier = Modifier
       .fillMaxSize()
-      .background(StudioBgDeep),
+      .background(StudioBgDeep)
+      .focusRequester(rootFocusRequester)
+      .focusable()
+      .onPreviewKeyEvent { ev ->
+        if (ev.type != KeyEventType.KeyDown || modalTextInputActive) return@onPreviewKeyEvent false
+        val ctrl = ev.isCtrlPressed
+        val shift = ev.isShiftPressed
+        when {
+          ctrl && shift && ev.key == Key.Z -> { viewModel.redo(); true }
+          ctrl && ev.key == Key.Z -> { viewModel.undo(); true }
+          shift && ev.key == Key.A -> { viewModel.setShowAddMeshSheet(true); true }
+          ev.key == Key.F3 -> { viewModel.setShowCommandSearchDialog(true); true }
+          !ctrl && ev.key == Key.G -> { viewModel.setTool(TransformTool.MOVE); true }
+          !ctrl && ev.key == Key.R -> { viewModel.setTool(TransformTool.ROTATE); true }
+          !ctrl && ev.key == Key.S -> { viewModel.setTool(TransformTool.SCALE); true }
+          !ctrl && ev.key == Key.Tab -> { viewModel.toggleTabEditMode(); true }
+          !ctrl && (ev.key == Key.X || ev.key == Key.Delete) -> { viewModel.deleteSelectedObjectShortcut(); true }
+          !ctrl && ev.key == Key.N -> { viewModel.toggleInspector(); true }
+          !ctrl && (ev.key == Key.One || ev.key == Key.NumPad1) -> { viewModel.applyCameraPreset(CameraPreset.FRONT); true }
+          !ctrl && (ev.key == Key.Three || ev.key == Key.NumPad3) -> { viewModel.applyCameraPreset(CameraPreset.RIGHT); true }
+          !ctrl && (ev.key == Key.Seven || ev.key == Key.NumPad7) -> { viewModel.applyCameraPreset(CameraPreset.TOP); true }
+          !ctrl && (ev.key == Key.Zero || ev.key == Key.NumPad0) -> { viewModel.toggleUseSceneCamera(!state.settings.useSceneCamera); true }
+          !ctrl && (ev.key == Key.Five || ev.key == Key.NumPad5) -> { viewModel.toggleViewportProjection(); true }
+          !ctrl && (ev.key == Key.Period || ev.key == Key.NumPadDot) -> { viewModel.frameObject(); true }
+          else -> false
+        }
+      },
   ) {
-    val isWideLayout = maxWidth >= 700.dp
+    val isLandscapeOrWide = maxWidth > maxHeight || maxWidth >= 700.dp
+    val isDesktopMode = when (state.settings.interfaceMode) {
+      InterfaceMode.DESKTOP -> true
+      InterfaceMode.MOBILE -> false
+      InterfaceMode.AUTO -> isLandscapeOrWide
+    }
     val isCompactBar = maxWidth < 400.dp
-    val inspectorWidth = if (isWideLayout) 308.dp else (maxWidth * 0.80f).coerceAtMost(318.dp)
+    val activeCfg = state.activeWorkspaceConfig
+    val inspectorWidth = if (isDesktopMode) {
+      activeCfg.rightPanelWidthDp.dp.coerceIn(190.dp, (maxWidth * 0.42f).coerceAtLeast(200.dp))
+    } else {
+      (maxWidth * 0.80f).coerceAtMost(318.dp)
+    }
+
+    LaunchedEffect(Unit) {
+      rootFocusRequester.requestFocus()
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-      TopStudioBar(
-        projectName = state.projectName,
-        canUndo = state.canUndo,
-        canRedo = state.canRedo,
-        isInspectorOpen = state.isInspectorOpen,
-        compact = isCompactBar,
-        onRenameProject = { viewModel.setShowRenameProjectDialog(true) },
-        onUndo = { viewModel.undo() },
-        onRedo = { viewModel.redo() },
-        onImport = launchModelPicker,
-        onOpenRender = { viewModel.openRenderExportSheet(context) },
-        onOpenNodeEditor = { viewModel.openNodeEditor() },
-        onToggleInspector = { viewModel.toggleInspector() },
-        onOpenSettings = { viewModel.setShowSettingsSheet(true) },
-        importEnabled = !state.isImporting,
-      )
+      if (isDesktopMode) {
+        DesktopMenuAndWorkspaceBar(
+          activeWorkspace = state.activeWorkspace,
+          hasUnsavedChanges = state.hasUnsavedChanges,
+          canUndo = state.canUndo,
+          canRedo = state.canRedo,
+          isDesktopChrome = true,
+          onSelectWorkspace = { viewModel.selectWorkspace(it, isLandscapeOrWide) },
+          onOpenSaveLayout = { viewModel.setShowSaveLayoutDialog(true) },
+          onResetLayout = { viewModel.resetWorkspaceLayout(context, isLandscapeOrWide) },
+          onSaveProject = { viewModel.saveProjectVerified(context) },
+          onOpenRecovery = { viewModel.openRecoverySheet(context) },
+          onImportModel = launchModelPicker,
+          onImportImagePlane = launchImagePlanePicker,
+          onImportRefImage = launchRefImagePicker,
+          onOpenImportExport = { viewModel.openImportExportSheet() },
+          onUndo = { viewModel.undo() },
+          onRedo = { viewModel.redo() },
+          onAddPrimitive = { viewModel.addPrimitive(it) },
+          onSelectCameraPreset = { viewModel.applyCameraPreset(it) },
+          onToggleProjection = { viewModel.toggleViewportProjection() },
+          onFocusSelected = { viewModel.frameObject() },
+          onResetCamera = { viewModel.resetCamera() },
+          onToggleSceneCamera = { viewModel.toggleUseSceneCamera(!state.settings.useSceneCamera) },
+          onDuplicateSelected = { viewModel.duplicateObject() },
+          onDeleteSelected = { viewModel.deleteSelectedObjectShortcut() },
+          onDeselectAll = { viewModel.deselectAll() },
+          onToggleTabEdit = { viewModel.toggleTabEditMode() },
+          onExtrude = { viewModel.extrudeSelected() },
+          onInset = { viewModel.insetSelected() },
+          onBevel = { viewModel.bevelSelected() },
+          onToggleSidePanel = { viewModel.toggleInspector() },
+          onToggleTimeline = { viewModel.toggleTimeline() },
+          onOpenCommandSearch = { viewModel.setShowCommandSearchDialog(true) },
+          onOpenRender = { viewModel.openRenderExportSheet(context) },
+          onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+          onOpenAiHub = { aiConnectViewModel.openHub(context) },
+          applyStatusBarPadding = true,
+        )
+      } else {
+        TopStudioBar(
+          projectName = state.projectName,
+          canUndo = state.canUndo,
+          canRedo = state.canRedo,
+          isInspectorOpen = state.isInspectorOpen,
+          compact = isCompactBar,
+          onRenameProject = { viewModel.setShowRenameProjectDialog(true) },
+          onUndo = { viewModel.undo() },
+          onRedo = { viewModel.redo() },
+          onImport = launchModelPicker,
+          onOpenRender = { viewModel.openRenderExportSheet(context) },
+          onOpenNodeEditor = { viewModel.openNodeEditor() },
+          onToggleInspector = { viewModel.toggleInspector() },
+          onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+          importEnabled = !state.isImporting,
+        )
+
+        DesktopMenuAndWorkspaceBar(
+          activeWorkspace = state.activeWorkspace,
+          hasUnsavedChanges = state.hasUnsavedChanges,
+          canUndo = state.canUndo,
+          canRedo = state.canRedo,
+          isDesktopChrome = false,
+          onSelectWorkspace = { viewModel.selectWorkspace(it, isLandscapeOrWide) },
+          onOpenSaveLayout = { viewModel.setShowSaveLayoutDialog(true) },
+          onResetLayout = { viewModel.resetWorkspaceLayout(context, isLandscapeOrWide) },
+          onSaveProject = { viewModel.saveProjectVerified(context) },
+          onOpenRecovery = { viewModel.openRecoverySheet(context) },
+          onImportModel = launchModelPicker,
+          onImportImagePlane = launchImagePlanePicker,
+          onImportRefImage = launchRefImagePicker,
+          onOpenImportExport = { viewModel.openImportExportSheet() },
+          onUndo = { viewModel.undo() },
+          onRedo = { viewModel.redo() },
+          onAddPrimitive = { viewModel.addPrimitive(it) },
+          onSelectCameraPreset = { viewModel.applyCameraPreset(it) },
+          onToggleProjection = { viewModel.toggleViewportProjection() },
+          onFocusSelected = { viewModel.frameObject() },
+          onResetCamera = { viewModel.resetCamera() },
+          onToggleSceneCamera = { viewModel.toggleUseSceneCamera(!state.settings.useSceneCamera) },
+          onDuplicateSelected = { viewModel.duplicateObject() },
+          onDeleteSelected = { viewModel.deleteSelectedObjectShortcut() },
+          onDeselectAll = { viewModel.deselectAll() },
+          onToggleTabEdit = { viewModel.toggleTabEditMode() },
+          onExtrude = { viewModel.extrudeSelected() },
+          onInset = { viewModel.insetSelected() },
+          onBevel = { viewModel.bevelSelected() },
+          onToggleSidePanel = { viewModel.toggleInspector() },
+          onToggleTimeline = { viewModel.toggleTimeline() },
+          onOpenCommandSearch = { viewModel.setShowCommandSearchDialog(true) },
+          onOpenRender = { viewModel.openRenderExportSheet(context) },
+          onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+          onOpenAiHub = { aiConnectViewModel.openHub(context) },
+          applyStatusBarPadding = false,
+        )
+      }
 
       StudioWorkspaceBar(
         activeSceneName = state.activeSceneSlot?.name ?: "Scene 1",
@@ -292,155 +528,257 @@ fun StudioScreen(
 
       Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
         Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-          // TextureView-backed OpenGL ES 2.0 Viewport
-          ViewportSurface(
-            sceneData = state.sceneData,
-            selectedObjectId = state.selectedObjectId,
-            selectedObjectIds = state.selectedObjectIds,
-            selectionMode = state.selectionMode,
-            selectedVertices = state.selectedVertices,
-            selectedEdges = state.selectedEdges,
-            selectedFaces = state.selectedFaces,
-            activeTool = state.activeTool,
-            settings = state.settings,
-            cameraCommand = state.cameraCommand,
-            onSelectObject = { viewModel.selectObject(it) },
-            onTapVertex = { viewModel.toggleVertexSelection(it) },
-            onTapEdge = { viewModel.toggleEdgeSelection(it) },
-            onTapFace = { viewModel.toggleFaceSelection(it) },
-            onFrameObject = { viewModel.frameObject(it) },
-            onTransformBegin = { viewModel.beginTransformGesture() },
-            onTransformUpdate = { id, t -> viewModel.updateObjectTransform(id, t) },
-            onTransformEnd = { viewModel.endTransformGesture() },
-            onGizmoAxisChanged = { viewModel.onGizmoAxisChanged(it) },
-            onCameraChanged = { viewModel.onCameraChanged(it) },
-            onFpsUpdated = { viewModel.onFpsUpdated(it) },
-            vfxBuffer = state.vfxBuffer,
-            sculptModeEnabled = state.sculptSettings.enabled,
-            weightPaintEnabled = state.rigSettings.weightPaintMode,
-            brushRadius = if (state.rigSettings.weightPaintMode) state.rigSettings.weightBrushRadius else state.sculptSettings.radius,
-            onSculptStrokeBegin = { viewModel.beginSculptStroke() },
-            onSculptStrokeMove = { id, hit, delta, norm -> viewModel.applySculptStroke(id, hit, delta, norm) },
-            onSculptStrokeEnd = { viewModel.endSculptStroke() },
-            onWeightPaintStroke = { id, hit -> viewModel.applyWeightPaintStroke(id, hit) },
-            modifier = Modifier.fillMaxSize().testTag("viewport_gl_surface"),
-          )
+          EditorSplitContainer(
+            config = activeCfg,
+            onChangePrimary = { viewModel.setWorkspacePrimaryEditor(it) },
+            onChangeSecondary = { viewModel.setWorkspaceSecondaryEditor(it) },
+            onSplitOrientation = { viewModel.setWorkspaceSplitOrientation(it) },
+            onSplitFraction = { viewModel.setWorkspaceSplitFraction(it) },
+            onToggleMaximize = { viewModel.toggleMaximizeEditor(it) },
+            renderEditor = { editorType ->
+              when (editorType) {
+                EditorType.VIEWPORT_3D -> {
+                  Column(modifier = Modifier.fillMaxSize()) {
+                    ViewportHeaderStrip(
+                      settings = state.settings,
+                      selectionMode = state.selectionMode,
+                      isBoxSelectActive = state.isBoxSelectActive,
+                      onSelectMode = { viewModel.setSelectionMode(it) },
+                      onSelectPreset = { viewModel.applyCameraPreset(it) },
+                      onToggleProjection = { viewModel.toggleViewportProjection() },
+                      onToggleSceneCamera = { viewModel.toggleUseSceneCamera(!state.settings.useSceneCamera) },
+                      onFocusSelected = { viewModel.frameObject() },
+                      onResetCamera = { viewModel.resetCamera() },
+                      onSetShadingMode = { viewModel.setShadingMode(it) },
+                      onSetTransformSpace = { viewModel.setTransformSpace(it) },
+                      onSetSnapMode = { viewModel.setSnapMode(it) },
+                      onToggleBoxSelect = { viewModel.toggleBoxSelectMode() },
+                      onUpdateSettings = { viewModel.updateSettings(it) },
+                    )
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                      // TextureView-backed OpenGL ES 2.0 Viewport
+                      ViewportSurface(
+                        sceneData = state.sceneData,
+                        selectedObjectId = state.selectedObjectId,
+                        selectedObjectIds = state.selectedObjectIds,
+                        selectionMode = state.selectionMode,
+                        selectedVertices = state.selectedVertices,
+                        selectedEdges = state.selectedEdges,
+                        selectedFaces = state.selectedFaces,
+                        activeTool = state.activeTool,
+                        settings = state.settings,
+                        cameraCommand = state.cameraCommand,
+                        onSelectObject = { viewModel.selectObject(it) },
+                        onTapVertex = { viewModel.toggleVertexSelection(it) },
+                        onTapEdge = { viewModel.toggleEdgeSelection(it) },
+                        onTapFace = { viewModel.toggleFaceSelection(it) },
+                        onFrameObject = { viewModel.frameObject(it) },
+                        onTransformBegin = { viewModel.beginTransformGesture() },
+                        onTransformUpdate = { id, t -> viewModel.updateObjectTransform(id, t) },
+                        onTransformEnd = { viewModel.endTransformGesture() },
+                        onGizmoAxisChanged = { viewModel.onGizmoAxisChanged(it) },
+                        onCameraChanged = { viewModel.onCameraChanged(it) },
+                        onFpsUpdated = { viewModel.onFpsUpdated(it) },
+                        vfxBuffer = state.vfxBuffer,
+                        sculptModeEnabled = state.sculptSettings.enabled,
+                        weightPaintEnabled = state.rigSettings.weightPaintMode,
+                        brushRadius = if (state.rigSettings.weightPaintMode) state.rigSettings.weightBrushRadius else state.sculptSettings.radius,
+                        onSculptStrokeBegin = { viewModel.beginSculptStroke() },
+                        onSculptStrokeMove = { id, hit, delta, norm -> viewModel.applySculptStroke(id, hit, delta, norm) },
+                        onSculptStrokeEnd = { viewModel.endSculptStroke() },
+                        onWeightPaintStroke = { id, hit -> viewModel.applyWeightPaintStroke(id, hit) },
+                        boxSelectEnabled = state.isBoxSelectActive,
+                        onBoxSelectRectChanged = { viewModel.setBoxSelectRect(it) },
+                        onBoxSelectCommit = { viewModel.selectObjectsInBox(it) },
+                        onRightClickContextMenu = { x, y -> viewModel.setContextMenuAt(x to y) },
+                        onCtrlSelectToggle = { viewModel.toggleObjectInMultiSelection(it) },
+                        adaptiveProfile = state.adaptivePerformanceProfile,
+                        modifier = Modifier.fillMaxSize().testTag("viewport_gl_surface"),
+                      )
 
-          // Top-left Stats + compact Object/Vertex/Edge/Face mode strip
-          Column(
-            modifier = Modifier.align(Alignment.TopStart).padding(start = 10.dp, top = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            if (state.settings.showStats) {
-              ViewportStatsOverlay(
-                fps = state.renderFps,
-                objectCount = state.sceneData.objects.size,
-                triangleCount = state.sceneData.totalTriangles(),
-              )
-            }
-            SelectionModeStrip(
-              activeMode = state.selectionMode,
-              onSelectMode = { viewModel.setSelectionMode(it) },
-            )
-            if (state.selectionMode != SelectionMode.OBJECT) {
-              SubEditQuickBar(
-                onSelectAll = { viewModel.selectAllSubElements() },
-                onClear = { viewModel.clearSubSelection() },
-                onExtrude = { viewModel.extrudeSelected() },
-                onInset = { viewModel.insetSelected() },
-                onBevel = { viewModel.bevelSelected() },
-              )
-            }
-          }
+                      // Live Box-Selection Rectangle Overlay
+                      state.boxSelectRect?.takeIf { it.size >= 4 }?.let { r ->
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                          val left = minOf(r[0], r[2])
+                          val top = minOf(r[1], r[3])
+                          val w = kotlin.math.abs(r[2] - r[0])
+                          val h = kotlin.math.abs(r[3] - r[1])
+                          drawRect(
+                            color = StudioCyan.copy(alpha = 0.14f),
+                            topLeft = Offset(left, top),
+                            size = Size(w, h),
+                          )
+                          drawRect(
+                            color = StudioCyan,
+                            topLeft = Offset(left, top),
+                            size = Size(w, h),
+                            style = Stroke(
+                              width = 2f,
+                              pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f)),
+                            ),
+                          )
+                        }
+                      }
 
-          // Top-right 3D Orientation Axis Triad + Active Camera Preview badge
-          Column(
-            modifier = Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 10.dp),
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            OrientationAxisGizmo(
-              cameraState = state.cameraState,
-              onSelectPreset = { viewModel.applyCameraPreset(it) },
-            )
-            if (state.settings.useSceneCamera) {
-              Surface(
-                shape = RoundedCornerShape(7.dp),
-                color = StudioOrangeDim,
-                border = androidx.compose.foundation.BorderStroke(1.dp, StudioOrange),
-                modifier = Modifier.clickable { viewModel.toggleUseSceneCamera(false) },
-              ) {
-                Text(
-                  text = "CAM VIEW • Exit",
-                  style = StudioMonoStyle,
-                  color = StudioOrange,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                      // Top-left Stats + compact sub-edit quick bar
+                      Column(
+                        modifier = Modifier.align(Alignment.TopStart).padding(start = 10.dp, top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
+                        if (state.settings.showStats) {
+                          ViewportStatsOverlay(
+                            fps = state.renderFps,
+                            objectCount = state.sceneData.objects.size,
+                            triangleCount = state.sceneData.totalTriangles(),
+                          )
+                        }
+                        if (state.selectionMode != SelectionMode.OBJECT) {
+                          SubEditQuickBar(
+                            onSelectAll = { viewModel.selectAllSubElements() },
+                            onClear = { viewModel.clearSubSelection() },
+                            onExtrude = { viewModel.extrudeSelected() },
+                            onInset = { viewModel.insetSelected() },
+                            onBevel = { viewModel.bevelSelected() },
+                          )
+                        }
+                      }
+
+                      // Top-right 3D Orientation Axis Triad + Active Camera Preview badge
+                      Column(
+                        modifier = Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 10.dp),
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
+                        OrientationAxisGizmo(
+                          cameraState = state.cameraState,
+                          onSelectPreset = { viewModel.applyCameraPreset(it) },
+                        )
+                        if (state.settings.useSceneCamera) {
+                          Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = StudioOrangeDim,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, StudioOrange),
+                            modifier = Modifier.clickable { viewModel.toggleUseSceneCamera(false) },
+                          ) {
+                            Text(
+                              text = "CAM VIEW • Exit",
+                              style = StudioMonoStyle,
+                              color = StudioOrange,
+                              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                          }
+                        }
+                      }
+
+                      // Left Floating / Docked Toolbar
+                      if (activeCfg.leftToolbarVisible) {
+                        LeftToolsBar(
+                          activeTool = state.activeTool,
+                          isMultiSelect = state.isMultiSelectMode,
+                          hasSelection = state.selectedObject != null,
+                          onSelectTool = { viewModel.setTool(it) },
+                          onToggleMultiSelect = { viewModel.toggleMultiSelectMode() },
+                          onAddMesh = { viewModel.setShowAddMeshSheet(true) },
+                          onFrameSelected = { viewModel.frameObject() },
+                          modifier = Modifier.align(Alignment.CenterStart).padding(start = 8.dp),
+                        )
+                      }
+
+                      // Active gizmo axis drag readout
+                      if (state.activeGizmoAxis != GizmoAxis.NONE) {
+                        val axisColor = when (state.activeGizmoAxis) {
+                          GizmoAxis.X -> AxisRed
+                          GizmoAxis.Y -> AxisGreen
+                          GizmoAxis.Z -> AxisBlue
+                          else -> StudioGold
+                        }
+                        Surface(
+                          shape = RoundedCornerShape(8.dp),
+                          color = StudioPanel,
+                          border = androidx.compose.foundation.BorderStroke(1.dp, axisColor),
+                          modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+                        ) {
+                          Text(
+                            text = "${state.activeTool.name} • ${state.activeGizmoAxis.name} (${state.settings.transformSpace.label})",
+                            style = StudioMonoStyle,
+                            color = axisColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                          )
+                        }
+                      }
+
+                      StatusToastBanner(
+                        message = state.statusBanner,
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 58.dp, start = 16.dp, end = 16.dp),
+                      )
+
+                      // Bottom-left selected object badge
+                      state.selectedObject?.let { sel ->
+                        val label = if (state.selectedObjectIds.size > 1) "${state.selectedObjectIds.size} selected" else sel.name
+                        Surface(
+                          shape = RoundedCornerShape(8.dp),
+                          color = StudioPanel.copy(alpha = 0.84f),
+                          border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+                          modifier = Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = 10.dp),
+                        ) {
+                          Text(label, style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        }
+                      }
+
+                      ShadingModeSwitcher(
+                        shadingMode = state.settings.shadingMode,
+                        onSelectMode = { viewModel.setShadingMode(it) },
+                        onResetCamera = { viewModel.resetCamera() },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 10.dp, bottom = 10.dp),
+                      )
+                    }
+                  }
+                }
+                EditorType.OUTLINER -> EmbeddedOutlinerEditor(state = state, viewModel = viewModel)
+                EditorType.PROPERTIES -> EmbeddedPropertiesEditor(
+                  state = state,
+                  viewModel = viewModel,
+                  onImportBaseTex = launchBaseTexPicker,
+                  onImportNormalTex = launchNormalTexPicker,
+                  onImportImagePlane = launchImagePlanePicker,
+                  onImportRefImage = launchRefImagePicker,
                 )
+                EditorType.TIMELINE -> BottomTimelinePanel(
+                  sceneData = state.sceneData,
+                  isOpen = true,
+                  isPlaying = state.isPlaying,
+                  isLooping = state.isLooping,
+                  currentFrame = state.currentFrame,
+                  startFrame = state.startFrame,
+                  endFrame = state.endFrame,
+                  fps = state.timelineFps,
+                  playbackSpeed = state.playbackSpeed,
+                  activeClipId = state.activeClipId,
+                  hasSelection = state.selectedObject != null,
+                  onToggleOpen = { viewModel.toggleTimeline() },
+                  onTogglePlay = { viewModel.togglePlayback() },
+                  onStopReset = { viewModel.stopAndResetPlayback() },
+                  onToggleLoop = { viewModel.toggleLoop() },
+                  onAddKeyframe = { viewModel.addOrUpdateKeyframe() },
+                  onScrubFrame = { viewModel.scrubFrame(it) },
+                  onSelectClip = { viewModel.setActiveClip(it) },
+                )
+                EditorType.UV_EDITOR -> EmbeddedUvEditor(state = state, viewModel = viewModel)
+                EditorType.IMAGE_EDITOR -> EmbeddedImageEditor(
+                  state = state,
+                  onImportImagePlane = launchImagePlanePicker,
+                  onImportRefImage = launchRefImagePicker,
+                )
+                EditorType.GRAPH_EDITOR -> EmbeddedGraphEditor(state = state, viewModel = viewModel)
+                EditorType.SHADER_EDITOR -> EmbeddedShaderOrNodeEditor(state = state, viewModel = viewModel, isNodeMode = false)
+                EditorType.NODE_EDITOR -> EmbeddedShaderOrNodeEditor(state = state, viewModel = viewModel, isNodeMode = true)
+                EditorType.VIDEO_SEQUENCER -> EmbeddedVideoSequencer(state = state, viewModel = viewModel)
               }
-            }
-          }
-
-          // Left Floating Toolbar
-          LeftToolsBar(
-            activeTool = state.activeTool,
-            isMultiSelect = state.isMultiSelectMode,
-            hasSelection = state.selectedObject != null,
-            onSelectTool = { viewModel.setTool(it) },
-            onToggleMultiSelect = { viewModel.toggleMultiSelectMode() },
-            onAddMesh = { viewModel.setShowAddMeshSheet(true) },
-            onFrameSelected = { viewModel.frameObject() },
-            modifier = Modifier.align(Alignment.CenterStart).padding(start = 10.dp),
+            },
+            modifier = Modifier.fillMaxSize(),
           )
 
-          // Active gizmo axis drag readout
-          if (state.activeGizmoAxis != GizmoAxis.NONE) {
-            val axisColor = when (state.activeGizmoAxis) {
-              GizmoAxis.X -> AxisRed
-              GizmoAxis.Y -> AxisGreen
-              GizmoAxis.Z -> AxisBlue
-              else -> StudioGold
-            }
-            Surface(
-              shape = RoundedCornerShape(8.dp),
-              color = StudioPanel,
-              border = androidx.compose.foundation.BorderStroke(1.dp, axisColor),
-              modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp),
-            ) {
-              Text(
-                text = "${state.activeTool.name} • ${state.activeGizmoAxis.name}",
-                style = StudioMonoStyle,
-                color = axisColor,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-              )
-            }
-          }
-
-          StatusToastBanner(
-            message = state.statusBanner,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 58.dp, start = 16.dp, end = 16.dp),
-          )
-
-          // Bottom-left selected object badge
-          state.selectedObject?.let { sel ->
-            val label = if (state.selectedObjectIds.size > 1) "${state.selectedObjectIds.size} selected" else sel.name
-            Surface(
-              shape = RoundedCornerShape(8.dp),
-              color = StudioPanel.copy(alpha = 0.84f),
-              border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
-              modifier = Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = 10.dp),
-            ) {
-              Text(label, style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
-            }
-          }
-
-          ShadingModeSwitcher(
-            shadingMode = state.settings.shadingMode,
-            onSelectMode = { viewModel.setShadingMode(it) },
-            onResetCamera = { viewModel.resetCamera() },
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 10.dp, bottom = 10.dp),
-          )
-
-          if (!isWideLayout) {
+          if (!isDesktopMode) {
             androidx.compose.animation.AnimatedVisibility(
               visible = state.isInspectorOpen,
               enter = slideInHorizontally { it },
@@ -452,29 +790,41 @@ fun StudioScreen(
                 subSelectionCount = subSelectionCount,
                 viewModel = viewModel,
                 onImportModel = launchModelPicker,
-                onImportBaseTex = { baseTexturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                onImportNormalTex = { normalMapPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                onImportBaseTex = launchBaseTexPicker,
+                onImportNormalTex = launchNormalTexPicker,
               )
             }
           }
         }
 
-        if (isWideLayout) {
-          androidx.compose.animation.AnimatedVisibility(
-            visible = state.isInspectorOpen,
-            enter = slideInHorizontally { it },
-            exit = slideOutHorizontally { it },
+        if (isDesktopMode && state.isInspectorOpen) {
+          // Resizable divider handle for right panel width
+          val currentWidthDp = activeCfg.rightPanelWidthDp
+          Box(
+            modifier = Modifier
+              .width(8.dp)
+              .fillMaxHeight()
+              .background(StudioBg)
+              .pointerInput(currentWidthDp) {
+                detectHorizontalDragGestures { _, dragPx ->
+                  val deltaDp = with(density) { dragPx.toDp().value }
+                  viewModel.setRightPanelWidthDp(currentWidthDp - deltaDp)
+                }
+              }
+              .testTag("desktop_right_panel_divider"),
+            contentAlignment = Alignment.Center,
           ) {
-            InspectorHost(
-              state = state,
-              subSelectionCount = subSelectionCount,
-              viewModel = viewModel,
-              onImportModel = launchModelPicker,
-              onImportBaseTex = { baseTexturePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-              onImportNormalTex = { normalMapPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-              modifier = Modifier.width(inspectorWidth),
-            )
+            Box(modifier = Modifier.width(2.dp).height(42.dp).background(StudioBorder, RoundedCornerShape(2.dp)))
           }
+          InspectorHost(
+            state = state,
+            subSelectionCount = subSelectionCount,
+            viewModel = viewModel,
+            onImportModel = launchModelPicker,
+            onImportBaseTex = launchBaseTexPicker,
+            onImportNormalTex = launchNormalTexPicker,
+            modifier = Modifier.width(inspectorWidth),
+          )
         }
       }
 
@@ -527,6 +877,11 @@ fun StudioScreen(
       onUpdateSettings = { viewModel.updateSettings(it) },
       onSelectCameraPreset = { viewModel.applyCameraPreset(it) },
       onResetScene = { viewModel.resetDefaultScene() },
+      deviceHardwareProfile = state.deviceHardwareProfile,
+      adaptiveProfile = state.adaptivePerformanceProfile,
+      onSelectQualityPreset = { viewModel.setQualityPreset(it) },
+      onToggleAdaptiveScaling = { viewModel.setAdaptivePerformanceEnabled(it) },
+      onRefreshDeviceInfo = { viewModel.refreshDeviceDiagnostics(context) },
     )
   }
 
@@ -723,10 +1078,17 @@ fun StudioScreen(
   if (state.showAi3DGenerator) {
     Ai3DGeneratorSheet(
       request = state.ai3dRequest,
+      serviceConfig = state.ai3dServiceConfig,
+      isTestingConnection = state.isTestingAi3dConnection,
       status = state.ai3dStatus,
       generatedAsset = state.ai3dGeneratedAsset,
       onDismiss = { viewModel.closeAi3DGenerator() },
       onUpdateRequest = { viewModel.updateAi3DRequest(it) },
+      onSaveConfig = { provider, proxyUrl, proxyToken, meshyKey ->
+        viewModel.saveAi3DServiceConfig(context, provider, proxyUrl, proxyToken, meshyKey)
+      },
+      onTestConnection = { viewModel.testAi3DConnection(context) },
+      onClearConfig = { viewModel.clearAi3DServiceConfig(context) },
       onPickReferenceImage = { aiRefImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
       onGenerate = { viewModel.startAi3DGeneration(context) },
       onCancel = { viewModel.cancelAi3DGeneration() },
@@ -837,9 +1199,84 @@ fun StudioScreen(
     )
   }
 
+  if (state.showCommandSearchDialog) {
+    val commands = remember(state.activeWorkspace, state.selectedObjectId, state.settings.viewportProjection) {
+      buildList {
+        add(StudioCommandItem("Undo", "Ctrl+Z") { viewModel.undo() })
+        add(StudioCommandItem("Redo", "Ctrl+Shift+Z") { viewModel.redo() })
+        add(StudioCommandItem("Add Mesh…", "Shift+A") { viewModel.setShowAddMeshSheet(true) })
+        PrimitiveKind.entries.forEach { k ->
+          add(StudioCommandItem("Add ${k.name.lowercase().replaceFirstChar { it.uppercase() }}", "") { viewModel.addPrimitive(k) })
+        }
+        add(StudioCommandItem("Import Image as Plane…", "") { launchImagePlanePicker() })
+        add(StudioCommandItem("Import Reference Image…", "") { launchRefImagePicker() })
+        add(StudioCommandItem("Move Tool", "G") { viewModel.setTool(TransformTool.MOVE) })
+        add(StudioCommandItem("Rotate Tool", "R") { viewModel.setTool(TransformTool.ROTATE) })
+        add(StudioCommandItem("Scale Tool", "S") { viewModel.setTool(TransformTool.SCALE) })
+        add(StudioCommandItem("Toggle Object / Edit Mode", "Tab") { viewModel.toggleTabEditMode() })
+        add(StudioCommandItem("Delete Selected", "X") { viewModel.deleteSelectedObjectShortcut() })
+        add(StudioCommandItem("Deselect All", "") { viewModel.deselectAll() })
+        add(StudioCommandItem("Box Select Toggle", "") { viewModel.toggleBoxSelectMode() })
+        add(StudioCommandItem("Toggle Side Panel", "N") { viewModel.toggleInspector() })
+        add(StudioCommandItem("Toggle Timeline", "") { viewModel.toggleTimeline() })
+        add(StudioCommandItem("Persp / Ortho Projection", "5") { viewModel.toggleViewportProjection() })
+        add(StudioCommandItem("Camera View", "0") { viewModel.toggleUseSceneCamera(!state.settings.useSceneCamera) })
+        add(StudioCommandItem("Focus Selected", ".") { viewModel.frameObject() })
+        add(StudioCommandItem("Front View", "1") { viewModel.applyCameraPreset(CameraPreset.FRONT) })
+        add(StudioCommandItem("Right View", "3") { viewModel.applyCameraPreset(CameraPreset.RIGHT) })
+        add(StudioCommandItem("Top View", "7") { viewModel.applyCameraPreset(CameraPreset.TOP) })
+        add(StudioCommandItem("Reset 3D Cursor", "") { viewModel.resetCursor3D() })
+        add(StudioCommandItem("Snap 3D Cursor to Selected", "") { viewModel.setCursor3DToSelected() })
+        add(StudioCommandItem("Save Project", "") { viewModel.saveProjectVerified(context) })
+        add(StudioCommandItem("Save / Restore Workspace Layout…", "") { viewModel.setShowSaveLayoutDialog(true) })
+        add(StudioCommandItem("Render & Export…", "") { viewModel.openRenderExportSheet(context) })
+        WorkspaceType.entries.forEach { ws ->
+          add(StudioCommandItem("Workspace: ${ws.label}", "") { viewModel.selectWorkspace(ws) })
+        }
+      }
+    }
+    CommandSearchDialog(
+      commands = commands,
+      onDismiss = { viewModel.setShowCommandSearchDialog(false) },
+    )
+  }
+
+  if (state.showSaveLayoutDialog) {
+    val cfg = context.resources.configuration
+    val wide = cfg.screenWidthDp >= 700 || cfg.screenWidthDp > cfg.screenHeightDp
+    SaveRestoreLayoutDialog(
+      activeWorkspaceLabel = state.activeWorkspace.label,
+      savedNames = state.savedLayoutNames,
+      onSaveNamed = { name -> viewModel.saveNamedWorkspaceLayout(context, name) },
+      onLoadNamed = { name -> viewModel.loadNamedWorkspaceLayout(context, name, wide) },
+      onDeleteNamed = { name -> viewModel.deleteNamedWorkspaceLayout(context, name) },
+      onResetCurrent = { viewModel.resetWorkspaceLayout(context, wide) },
+      onDismiss = { viewModel.setShowSaveLayoutDialog(false) },
+    )
+  }
+
+  if (state.showContextMenuAt != null) {
+    ViewportContextMenuDialog(
+      hasSelection = state.selectedObjectId != null,
+      onAddPrimitive = { viewModel.addPrimitive(it) },
+      onDuplicate = { viewModel.duplicateObject() },
+      onFocus = { viewModel.frameObject() },
+      onToggleTabEdit = { viewModel.toggleTabEditMode() },
+      onSnapCursorToSelected = { viewModel.setCursor3DToSelected() },
+      onDelete = { viewModel.deleteSelectedObjectShortcut() },
+      onDismiss = { viewModel.setContextMenuAt(null) },
+    )
+  }
+
   state.errorDialogMessage?.let { msg ->
     ImportErrorDialog(message = msg, onDismiss = { viewModel.dismissError() })
   }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+  is Activity -> this
+  is ContextWrapper -> baseContext.findActivity()
+  else -> null
 }
 
 @Composable

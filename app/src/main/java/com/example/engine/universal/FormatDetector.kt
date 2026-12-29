@@ -26,6 +26,16 @@ object FormatDetector {
       )
     }
 
+    // 0. Block executable/application packages immediately (never treat as 3D assets)
+    ImageFormatDetector.isBlockedExecutable(bytes, fileName)?.let { blocked ->
+      return FormatDetectionResult(
+        format = ModelFormat.UNKNOWN,
+        confidence = "blocked",
+        detail = blocked,
+        isSupportedForImport = false,
+      )
+    }
+
     // 1. Binary magic byte signatures (authoritative)
     if (bytes.size >= 4) {
       val magicLE = ByteBuffer.wrap(bytes, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int

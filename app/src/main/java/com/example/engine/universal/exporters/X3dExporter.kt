@@ -96,7 +96,7 @@ object X3dExporter {
           sceneSb.append("$indent      <Normal vector=\"$nrms\"/>\n")
         }
         if (hasUvs) {
-          val uvs = prim.uvs!!
+          val uvs = prim.uvs ?: FloatArray(0)
           val tc = buildString {
             var i = 0
             while (i + 1 < uvs.size) {

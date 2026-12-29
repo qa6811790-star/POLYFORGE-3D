@@ -35,15 +35,15 @@ object PlyExporter {
         val b = ((mat?.baseColor?.getOrElse(2) { 0.8f } ?: 0.8f) * 255f).toInt().coerceIn(0, 255)
         val vc = prim.vertexCount
         val hasNorm = prim.normals.size == prim.positions.size
-        val hasUv = prim.uvs != null && prim.uvs.size == vc * 2
+        val uvArr = prim.uvs?.takeIf { it.size == vc * 2 }
 
         for (v in 0 until vc) {
           val p = Mat4.transformPoint(world, Vec3(prim.positions[v * 3], prim.positions[v * 3 + 1], prim.positions[v * 3 + 2]))
           val n = if (hasNorm) {
             Mat4.transformDirection(world, Vec3(prim.normals[v * 3], prim.normals[v * 3 + 1], prim.normals[v * 3 + 2])).normalized()
           } else Vec3.UP
-          val u = if (hasUv) prim.uvs!![v * 2] else 0f
-          val vv = if (hasUv) 1f - prim.uvs!![v * 2 + 1] else 0f
+          val u = if (uvArr != null) uvArr[v * 2] else 0f
+          val vv = if (uvArr != null) 1f - uvArr[v * 2 + 1] else 0f
           bodyVerts.append(String.format(Locale.US, "%.6f %.6f %.6f %.6f %.6f %.6f %.5f %.5f %d %d %d\n", p.x, p.y, p.z, n.x, n.y, n.z, u, vv, r, g, b))
         }
         var t = 0
