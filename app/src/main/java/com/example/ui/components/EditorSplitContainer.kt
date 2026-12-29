@@ -67,6 +67,7 @@ fun EditorSplitContainer(
   onToggleMaximize: (EditorType) -> Unit,
   renderEditor: @Composable (EditorType) -> Unit,
   modifier: Modifier = Modifier,
+  onSwapPanes: (() -> Unit)? = null,
 ) {
   val density = LocalDensity.current
   val maxEd = config.maximizedEditor
@@ -83,6 +84,7 @@ fun EditorSplitContainer(
         onToggleSplitOrientation = {
           onSplitOrientation(if (config.splitOrientation == SplitOrientation.HORIZONTAL) SplitOrientation.VERTICAL else SplitOrientation.HORIZONTAL)
         },
+        onSwapPanes = null,
         onToggleMaximize = { onToggleMaximize(maxEd) },
         onClose = { onToggleMaximize(maxEd) },
       )
@@ -136,6 +138,11 @@ fun EditorSplitContainer(
             canClose = true,
             onSelectEditor = { onChangeSecondary(it) },
             onToggleSplitOrientation = { onSplitOrientation(SplitOrientation.VERTICAL) },
+            onSwapPanes = onSwapPanes ?: {
+              val oldP = config.primaryEditor
+              onChangePrimary(sec)
+              onChangeSecondary(oldP)
+            },
             onToggleMaximize = { onToggleMaximize(sec) },
             onClose = { onChangeSecondary(null) },
           )
@@ -172,6 +179,11 @@ fun EditorSplitContainer(
             canClose = true,
             onSelectEditor = { onChangeSecondary(it) },
             onToggleSplitOrientation = { onSplitOrientation(SplitOrientation.HORIZONTAL) },
+            onSwapPanes = onSwapPanes ?: {
+              val oldP = config.primaryEditor
+              onChangePrimary(sec)
+              onChangeSecondary(oldP)
+            },
             onToggleMaximize = { onToggleMaximize(sec) },
             onClose = { onChangeSecondary(null) },
           )
@@ -191,6 +203,7 @@ private fun EditorPaneHeader(
   canClose: Boolean,
   onSelectEditor: (EditorType) -> Unit,
   onToggleSplitOrientation: () -> Unit,
+  onSwapPanes: (() -> Unit)?,
   onToggleMaximize: () -> Unit,
   onClose: () -> Unit,
 ) {
@@ -227,6 +240,11 @@ private fun EditorPaneHeader(
       }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
+      if (onSwapPanes != null) {
+        IconButton(onClick = onSwapPanes, modifier = Modifier.testTag("editor_swap_panes_btn")) {
+          Text("⇄", fontSize = 12.sp, color = StudioTextSecondary)
+        }
+      }
       IconButton(onClick = onToggleSplitOrientation, modifier = Modifier.testTag("editor_split_toggle_btn")) {
         Icon(Icons.Rounded.Splitscreen, contentDescription = "Toggle H/V Split", tint = StudioTextSecondary, modifier = Modifier.size(14.dp))
       }
@@ -235,7 +253,7 @@ private fun EditorPaneHeader(
       }
       if (canClose) {
         IconButton(onClick = onClose, modifier = Modifier.testTag("editor_close_btn")) {
-          Icon(Icons.Rounded.Close, contentDescription = "Close Editor", tint = StudioTextSecondary, modifier = Modifier.size(14.dp))
+          Icon(Icons.Rounded.Close, contentDescription = "Minimize / Close Editor", tint = StudioTextSecondary, modifier = Modifier.size(14.dp))
         }
       }
     }

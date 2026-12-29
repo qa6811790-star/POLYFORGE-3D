@@ -227,6 +227,18 @@ fun NodeEditorSheet(
         }
       }
 
+      val warnings = evalResult?.backendWarnings.orEmpty()
+      if (warnings.isNotEmpty()) {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF2B2416))
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        ) {
+          Text("GLES 2.0 backend: ${warnings.joinToString(" • ")}", style = StudioMonoStyle, color = StudioGold)
+        }
+      }
+
       // Interactive Zoom/Pan Graph Canvas
       Box(
         modifier = Modifier
@@ -475,7 +487,43 @@ fun NodeEditorSheet(
                   }
                 }
               }
-              else -> Text("Connect node outputs into Material Output sockets to drive live PBR shading & geometry displacement.", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
+              NodeType.NOISE_TEXTURE, NodeType.VORONOI_TEXTURE -> {
+                NodeRgbSlider("Scale", selectedNode.value, 0.1f..1.5f) { v -> onUpdateNode(selectedNode.id) { it.copy(value = v) } }
+                NodeRgbSlider("Tint R", selectedNode.colorRgb[0]) { r -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(r, it.colorRgb[1], it.colorRgb[2])) } }
+                NodeRgbSlider("Tint G", selectedNode.colorRgb[1]) { g -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(it.colorRgb[0], g, it.colorRgb[2])) } }
+                NodeRgbSlider("Tint B", selectedNode.colorRgb[2]) { b -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(it.colorRgb[0], it.colorRgb[1], b)) } }
+              }
+              NodeType.GRADIENT_TEXTURE -> {
+                NodeRgbSlider("Mode (<.5 Lin)", selectedNode.value) { v -> onUpdateNode(selectedNode.id) { it.copy(value = v) } }
+                NodeRgbSlider("End R", selectedNode.colorRgb[0]) { r -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(r, it.colorRgb[1], it.colorRgb[2])) } }
+                NodeRgbSlider("End G", selectedNode.colorRgb[1]) { g -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(it.colorRgb[0], g, it.colorRgb[2])) } }
+                NodeRgbSlider("End B", selectedNode.colorRgb[2]) { b -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(it.colorRgb[0], it.colorRgb[1], b)) } }
+              }
+              NodeType.NORMAL_MAP, NodeType.BUMP -> {
+                NodeRgbSlider("Strength", selectedNode.value, 0.1f..2.5f) { v -> onUpdateNode(selectedNode.id) { it.copy(value = v) } }
+              }
+              NodeType.MAPPING -> {
+                NodeRgbSlider("UV Scale", selectedNode.value, 0.25f..6.0f) { v -> onUpdateNode(selectedNode.id) { it.copy(value = v) } }
+                NodeRgbSlider("Offset U", selectedNode.secondaryValue, -1.0f..1.0f) { v -> onUpdateNode(selectedNode.id) { it.copy(secondaryValue = v) } }
+              }
+              NodeType.DIFFUSE_BSDF, NodeType.GLOSSY_BSDF, NodeType.EMISSION_SHADER, NodeType.TRANSPARENT_BSDF -> {
+                NodeRgbSlider("R", selectedNode.colorRgb[0]) { r -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(r, it.colorRgb[1], it.colorRgb[2])) } }
+                NodeRgbSlider("G", selectedNode.colorRgb[1]) { g -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(it.colorRgb[0], g, it.colorRgb[2])) } }
+                NodeRgbSlider("B", selectedNode.colorRgb[2]) { b -> onUpdateNode(selectedNode.id) { it.copy(colorRgb = floatArrayOf(it.colorRgb[0], it.colorRgb[1], b)) } }
+                NodeRgbSlider(
+                  if (selectedNode.type == NodeType.EMISSION_SHADER) "Strength" else "Param",
+                  selectedNode.value,
+                  if (selectedNode.type == NodeType.EMISSION_SHADER) 0.2f..2.0f else 0.05f..1.0f,
+                ) { v -> onUpdateNode(selectedNode.id) { it.copy(value = v) } }
+              }
+              else -> {
+                val note = selectedNode.type.backendNote
+                Text(
+                  text = note ?: "Connect node outputs into Principled PBR or Material Output sockets to drive live viewport shading & procedural textures.",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (note != null) StudioGold else StudioTextMuted,
+                )
+              }
             }
           }
         }
@@ -485,9 +533,12 @@ fun NodeEditorSheet(
 }
 
 private fun nodeAccent(cat: NodeCategory): Color = when (cat) {
+  NodeCategory.SHADER -> Color(0xFF38B2AC)
+  NodeCategory.TEXTURE -> Color(0xFFED8936)
   NodeCategory.INPUT -> StudioBlue
   NodeCategory.COLOR -> StudioGold
   NodeCategory.MATH -> Color(0xFF9F7AEA)
+  NodeCategory.VECTOR -> Color(0xFF667EEA)
   NodeCategory.GEOMETRY -> Color(0xFF4FD1C5)
   NodeCategory.OUTPUT -> StudioOrange
   NodeCategory.GROUP -> StudioTextMuted

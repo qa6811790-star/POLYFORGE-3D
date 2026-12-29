@@ -71,8 +71,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.input.pointer.pointerInput
 import com.example.engine.modeling.MirrorAxis
 import com.example.engine.modeling.ModifierKind
+import com.example.engine.modeling.StackModifierKind
+import com.example.engine.modeling.UvEditorEngine
+import com.example.engine.modeling.UvProjectionKind
 import com.example.engine.scene.AnimationPath
 import com.example.engine.scene.ObjectType
 import com.example.engine.scene.SceneCollection
@@ -381,26 +387,79 @@ fun EmbeddedPropertiesEditor(
           )
         }
         PropertiesSubTab.MODIFIERS -> {
-          Text("Mesh Modifiers (Bake to Geometry)", style = MaterialTheme.typography.labelLarge, color = StudioOrange)
-          Text(
-            "All listed modifiers perform real mesh geometry edits (undoable with Ctrl+Z). Boolean CSG is not bundled.",
-            style = MaterialTheme.typography.labelSmall,
-            color = StudioTextMuted,
-          )
-          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text("Non-Destructive Modifier Stack", style = MaterialTheme.typography.labelLarge, color = StudioOrange)
+          val stack = state.selectedObject?.id?.let { state.modifierStacks[it] }.orEmpty()
+          Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             MirrorAxis.entries.forEach { ax ->
               TinyPillBtn("Axis ${ax.label}", state.pendingModifierAxis == ax) { viewModel.setPendingModifierAxis(ax) }
             }
           }
-          ModifierKind.entries.forEach { kind ->
-            Button(
-              onClick = { viewModel.applyModifier(kind) },
-              enabled = obj?.type == ObjectType.MESH,
-              modifier = Modifier.fillMaxWidth().height(36.dp).testTag("modifier_apply_${kind.name.lowercase()}"),
-              colors = ButtonDefaults.buttonColors(containerColor = StudioOrangeDim, contentColor = StudioOrange),
-              shape = RoundedCornerShape(6.dp),
-            ) {
-              Text("Apply ${kind.label}", fontSize = 11.sp)
+          // Add any of the 10 non-destructive modifiers
+          Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            StackModifierKind.entries.forEach { kind ->
+              TinyPillBtn("+ ${kind.shortLabel}", false) { viewModel.addStackModifier(kind) }
+            }
+          }
+          if (stack.isEmpty()) {
+            Text(
+              "No stack modifiers on selected mesh. Add any of the 10 modifiers above — base geometry is preserved until Applied.",
+              style = MaterialTheme.typography.labelSmall,
+              color = StudioTextMuted,
+            )
+          } else {
+            stack.forEachIndexed { idx, entry ->
+              Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = StudioSurface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, if (entry.enabled) StudioOrange.copy(alpha = 0.5f) else StudioBorder),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                  Text("${idx + 1}. ${entry.kind.label}", fontSize = 10.sp, color = if (entry.enabled) StudioTextPrimary else StudioTextMuted, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                  TinyPillBtn(if (entry.enabled) "ON" else "OFF", entry.enabled) { viewModel.toggleStackModifier(entry.id) }
+                  TinyPillBtn("↑", false) { viewModel.moveStackModifier(idx, idx - 1) }
+                  TinyPillBtn("↓", false) { viewModel.moveStackModifier(idx, idx + 1) }
+                  TinyPillBtn("Apply", false) { viewModel.applyStackModifierPermanently(entry.id) }
+                  TinyPillBtn("✕", false) { viewModel.removeStackModifier(entry.id) }
+                }
+              }
+            }
+          }
+          if (state.modifierWarnings.isNotEmpty()) {
+            Text(state.modifierWarnings.joinToString(" • "), style = StudioMonoStyle, color = StudioGold)
+          }
+          Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(StudioBorder))
+          Text("Modeling & Cleanup Tools", style = MaterialTheme.typography.labelLarge, color = StudioCyan)
+          Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TinyPillBtn("Loop Cut", false) { viewModel.runLoopCut() }
+            TinyPillBtn("Extrude Reg", false) { viewModel.runExtrudeRegion() }
+            TinyPillBtn("Spin 8x", false) { viewModel.runSpinTool() }
+            TinyPillBtn("Linked Dup", false) { viewModel.linkedDuplicateSelected() }
+            TinyPillBtn("Cleanup", false) { viewModel.runMeshCleanup() }
+            TinyPillBtn("Merge Dist", false) { viewModel.runMergeByDistance() }
+            TinyPillBtn("Recalc Norm", false) { viewModel.runRecalculateNormals() }
+            TinyPillBtn("Flip Norm", false) { viewModel.runFlipNormals() }
+            TinyPillBtn("Validate", false) { viewModel.runValidateSelectedMesh() }
+          }
+          Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(StudioBorder))
+          Text("Quick Bake Modifiers", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+          ModifierKind.entries.chunked(2).forEach { pair ->
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+              pair.forEach { kind ->
+                Button(
+                  onClick = { viewModel.applyModifier(kind) },
+                  enabled = obj?.type == ObjectType.MESH,
+                  modifier = Modifier.weight(1f).height(34.dp).testTag("modifier_apply_${kind.name.lowercase()}"),
+                  colors = ButtonDefaults.buttonColors(containerColor = StudioOrangeDim, contentColor = StudioOrange),
+                  shape = RoundedCornerShape(6.dp),
+                ) {
+                  Text(kind.shortLabel, fontSize = 10.sp)
+                }
+              }
             }
           }
         }
@@ -472,18 +531,41 @@ fun EmbeddedUvEditor(
   modifier: Modifier = Modifier,
 ) {
   val prim = state.selectedObject?.primitives?.firstOrNull()
+  var showChecker by remember { mutableStateOf(true) }
+  var showOverlaps by remember { mutableStateOf(false) }
+  var zoom by remember { mutableFloatStateOf(1f) }
+  var panX by remember { mutableFloatStateOf(0f) }
+  var panY by remember { mutableFloatStateOf(0f) }
+  val checkerBmp = remember { UvEditorEngine.createCheckerBitmap(256, 8) }
+  val overlapTris = remember(prim?.id, prim?.uvs, showOverlaps) {
+    if (showOverlaps && prim != null && prim.uvs != null) UvEditorEngine.detectUvOverlaps(prim, prim.uvs) else emptySet()
+  }
+  val uvMapNames = state.selectedObject?.id?.let { state.uvMapSets[it]?.maps?.keys?.toList() }.orEmpty().ifEmpty { listOf("UVMap") }
+  val activeUvMap = state.selectedObject?.id?.let { state.uvMapSets[it]?.activeMap } ?: "UVMap"
+
   Column(modifier = modifier.fillMaxSize().background(StudioPanel).padding(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    // Projections & Unwrap Strip
     Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-      listOf(
-        "BOX_PROJECT" to "Box Unwrap",
-        "ROTATE_90" to "Rot 90°",
-        "FLIP_U" to "Flip U",
-        "FLIP_V" to "Flip V",
-        "SCALE_UP" to "Scale+",
-        "SCALE_DOWN" to "Scale−",
-      ).forEach { (op, lbl) ->
-        TinyPillBtn(lbl, false) { viewModel.transformSelectedUvs(op) }
+      UvProjectionKind.entries.forEach { proj ->
+        TinyPillBtn(proj.label, false) { viewModel.projectSelectedUvs(proj) }
       }
+      TinyPillBtn("Pack", false) { viewModel.packSelectedUvs() }
+      TinyPillBtn("Stitch", false) { viewModel.stitchSelectedUvs() }
+      TinyPillBtn("Rot 90°", false) { viewModel.transformSelectedUvs("ROTATE_90") }
+      TinyPillBtn("Flip U", false) { viewModel.transformSelectedUvs("FLIP_U") }
+      TinyPillBtn("Flip V", false) { viewModel.transformSelectedUvs("FLIP_V") }
+      TinyPillBtn("Scale+", false) { viewModel.transformSelectedUvs("SCALE_UP") }
+      TinyPillBtn("Scale−", false) { viewModel.transformSelectedUvs("SCALE_DOWN") }
+    }
+    // Display & Multi-UV Maps Strip
+    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+      TinyPillBtn("Checker", showChecker) { showChecker = !showChecker }
+      TinyPillBtn(if (showOverlaps) "Overlaps (${overlapTris.size})" else "Overlaps", showOverlaps) { showOverlaps = !showOverlaps }
+      TinyPillBtn("Reset View", false) { zoom = 1f; panX = 0f; panY = 0f }
+      uvMapNames.forEach { name ->
+        TinyPillBtn(name, name == activeUvMap) { viewModel.switchUvMap(name) }
+      }
+      TinyPillBtn("+ UV Map", false) { viewModel.createUvMap() }
     }
     Box(
       modifier = Modifier
@@ -491,7 +573,14 @@ fun EmbeddedUvEditor(
         .fillMaxWidth()
         .clip(RoundedCornerShape(6.dp))
         .background(Color(0xFF14161A))
-        .border(1.dp, StudioBorder, RoundedCornerShape(6.dp)),
+        .border(1.dp, StudioBorder, RoundedCornerShape(6.dp))
+        .pointerInput(Unit) {
+          detectTransformGestures { _, pan, gestureZoom, _ ->
+            zoom = (zoom * gestureZoom).coerceIn(0.6f, 5.0f)
+            panX += pan.x
+            panY += pan.y
+          }
+        },
     ) {
       if (prim == null || prim.uvs == null || prim.uvs.isEmpty()) {
         Text("Select a mesh with UVs", color = StudioTextMuted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.align(Alignment.Center))
@@ -499,11 +588,28 @@ fun EmbeddedUvEditor(
         Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
           val w = size.width; val h = size.height
           if (w <= 0f || h <= 0f) return@Canvas
+          fun toScreen(u: Float, v: Float): Offset = Offset(
+            panX + (u.coerceIn(-4f, 5f) * w) * zoom + (w * (1f - zoom) * 0.5f),
+            panY + ((1f - v.coerceIn(-4f, 5f)) * h) * zoom + (h * (1f - zoom) * 0.5f),
+          )
+          // Checker preview background in [0,1]x[0,1]
+          if (showChecker && !checkerBmp.isRecycled) {
+            val tl = toScreen(0f, 1f)
+            val br = toScreen(1f, 0f)
+            val dstW = (br.x - tl.x).toInt().coerceAtLeast(1)
+            val dstH = (br.y - tl.y).toInt().coerceAtLeast(1)
+            drawImage(
+              image = checkerBmp.asImageBitmap(),
+              dstOffset = androidx.compose.ui.unit.IntOffset(tl.x.toInt(), tl.y.toInt()),
+              dstSize = androidx.compose.ui.unit.IntSize(dstW, dstH),
+              alpha = 0.28f,
+            )
+          }
           // Draw unit UV grid
           for (i in 0..4) {
             val f = i / 4f
-            drawLine(StudioBorder.copy(alpha = 0.4f), Offset(f * w, 0f), Offset(f * w, h), 1f)
-            drawLine(StudioBorder.copy(alpha = 0.4f), Offset(0f, f * h), Offset(w, f * h), 1f)
+            drawLine(StudioBorder.copy(alpha = 0.45f), toScreen(f, 0f), toScreen(f, 1f), 1f)
+            drawLine(StudioBorder.copy(alpha = 0.45f), toScreen(0f, f), toScreen(1f, f), 1f)
           }
           val uvs = prim.uvs
           val idxs = prim.indices
@@ -514,24 +620,19 @@ fun EmbeddedUvEditor(
             val b = t * 3
             val i0 = idxs[b]; val i1 = idxs[b + 1]; val i2 = idxs[b + 2]
             if (i0 in 0 until vCount && i1 in 0 until vCount && i2 in 0 until vCount) {
-              // Imported / edited UVs can be corrupt. Ignore non-finite coordinates
-              // and bound preview coordinates so a bad UV cannot overflow Canvas math.
               val raw = floatArrayOf(
                 uvs[i0 * 2], uvs[i0 * 2 + 1],
                 uvs[i1 * 2], uvs[i1 * 2 + 1],
                 uvs[i2 * 2], uvs[i2 * 2 + 1],
               )
               if (raw.all { it.isFinite() }) {
-                fun uvPoint(u: Float, v: Float): Offset = Offset(
-                  u.coerceIn(-4f, 5f) * w,
-                  (1f - v.coerceIn(-4f, 5f)) * h,
-                )
-                val p0 = uvPoint(raw[0], raw[1])
-                val p1 = uvPoint(raw[2], raw[3])
-                val p2 = uvPoint(raw[4], raw[5])
-                drawLine(StudioOrange.copy(alpha = 0.72f), p0, p1, 1.1f)
-                drawLine(StudioOrange.copy(alpha = 0.72f), p1, p2, 1.1f)
-                drawLine(StudioOrange.copy(alpha = 0.72f), p2, p0, 1.1f)
+                val p0 = toScreen(raw[0], raw[1])
+                val p1 = toScreen(raw[2], raw[3])
+                val p2 = toScreen(raw[4], raw[5])
+                val col = if (t in overlapTris) Color(0xFFFF4D4F) else StudioOrange.copy(alpha = 0.78f)
+                drawLine(col, p0, p1, 1.1f)
+                drawLine(col, p1, p2, 1.1f)
+                drawLine(col, p2, p0, 1.1f)
               }
             }
             t++

@@ -175,6 +175,10 @@ fun RightInspectorPanel(
   sculptSettings: SculptSettings = SculptSettings(),
   onUpdateSculptSettings: ((SculptSettings) -> SculptSettings) -> Unit = {},
   onSubdivideForSculpt: () -> Unit = {},
+  onVoxelRemeshForSculpt: (() -> Unit)? = null,
+  onInvertSculptMask: (() -> Unit)? = null,
+  onClearSculptMask: (() -> Unit)? = null,
+  sculptMaskedCount: Int = 0,
   rigSettings: RigSettings = RigSettings(),
   hasSavedRig: Boolean = false,
   onCreateHumanArmature: () -> Unit = {},
@@ -299,6 +303,10 @@ fun RightInspectorPanel(
           settings = sculptSettings,
           onUpdateSettings = onUpdateSculptSettings,
           onSubdivide = onSubdivideForSculpt,
+          onVoxelRemesh = onVoxelRemeshForSculpt,
+          onInvertMask = onInvertSculptMask,
+          onClearMask = onClearSculptMask,
+          maskVertexCount = sculptMaskedCount,
           modifier = Modifier.weight(1f),
         )
 

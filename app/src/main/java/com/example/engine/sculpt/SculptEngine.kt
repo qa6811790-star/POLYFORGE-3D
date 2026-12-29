@@ -12,11 +12,24 @@ import kotlin.math.sqrt
 enum class SculptBrush(val label: String, val shortLabel: String) {
   DRAW("Draw", "Draw"),
   CLAY("Clay", "Clay"),
+  CLAY_STRIPS("Clay Strips", "Strips"),
+  DRAW_SHARP("Draw Sharp", "Sharp"),
   SMOOTH("Smooth", "Smooth"),
   GRAB("Grab", "Grab"),
   INFLATE("Inflate", "Inflate"),
-  CREASE("Crease", "Crease"),
   PINCH("Pinch", "Pinch"),
+  CREASE("Crease", "Crease"),
+  FLATTEN("Flatten", "Flatten"),
+  SCRAPE("Scrape", "Scrape"),
+  MASK("Mask", "Mask"),
+}
+
+enum class SculptFalloff(val label: String) {
+  SMOOTH("Smooth"),
+  SPHERE("Sphere"),
+  LINEAR("Linear"),
+  SHARP("Sharp"),
+  CONSTANT("Const"),
 }
 
 data class SculptSettings(
@@ -24,14 +37,19 @@ data class SculptSettings(
   val brush: SculptBrush = SculptBrush.DRAW,
   val radius: Float = 0.55f,
   val strength: Float = 0.45f,
+  val falloff: SculptFalloff = SculptFalloff.SMOOTH,
   val invert: Boolean = false,
   val symmetryX: Boolean = false,
+  val symmetryY: Boolean = false,
+  val symmetryZ: Boolean = false,
   val dynamicTopology: Boolean = false,
   val dyntopoMaxVertices: Int = 8000,
+  val pressureScale: Float = 1.0f,
 )
 
 /**
- * Real-time 3D mesh sculpting engine operating directly on immutable MeshPrimitive buffers.
+ * Step 34: Real-time 3D mesh sculpting engine with 12 brushes, X/Y/Z symmetry,
+ * falloff curves, vertex masking, DynTopo, voxel remesh, and stylus pressure support.
  * Welds coincident seam vertices so cubes/hard-edged meshes deform without cracking.
  */
 object SculptEngine {
@@ -44,8 +62,10 @@ object SculptEngine {
     localDelta: Vec3,
     localHitNormal: Vec3,
     settings: SculptSettings,
+    vertexMask: FloatArray? = null,
   ): MeshPrimitive {
     if (prim.vertexCount == 0 || prim.indices.size < 3) return prim
+    if (settings.brush == SculptBrush.MASK) return prim
 
     val workingPrim = if (settings.dynamicTopology && settings.brush != SculptBrush.GRAB) {
       subdivideLocalEdges(prim, localHit, settings.radius * 1.1f, settings.dyntopoMaxVertices)
@@ -65,7 +85,7 @@ object SculptEngine {
     val radius = settings.radius.coerceIn(0.08f, 4.0f)
     val radiusSq = radius * radius
     val dirSign = if (settings.invert) -1f else 1f
-    val strength = settings.strength.coerceIn(0.02f, 1.0f)
+    val strength = (settings.strength * settings.pressureScale.coerceIn(0.15f, 1.5f)).coerceIn(0.02f, 1.0f)
 
     // Precompute welded vertex clusters so split normals / UV seams move cohesively
     val clusterIds = buildClusterMap(pos)
@@ -73,18 +93,7 @@ object SculptEngine {
     // Build adjacency only when Smooth brush is active
     val adjacency = if (settings.brush == SculptBrush.SMOOTH) buildAdjacency(workingPrim.indices, vCount) else null
 
-    val centers = if (settings.symmetryX && abs(localHit.x) > 0.01f) {
-      listOf(
-        Triple(localHit, localDelta, localHitNormal.normalized()),
-        Triple(
-          Vec3(-localHit.x, localHit.y, localHit.z),
-          Vec3(-localDelta.x, localDelta.y, localDelta.z),
-          Vec3(-localHitNormal.x, localHitNormal.y, localHitNormal.z).normalized(),
-        ),
-      )
-    } else {
-      listOf(Triple(localHit, localDelta, localHitNormal.normalized()))
-    }
+    val centers = buildSymmetryCenters(localHit, localDelta, localHitNormal.normalized(), settings)
 
     val snapshot = pos.copyOf()
     val displacedCluster = HashMap<Int, Vec3>()
@@ -101,7 +110,7 @@ object SculptEngine {
         val p = Vec3(snapshot[b], snapshot[b + 1], snapshot[b + 2])
         val d2 = (p - center).lengthSq()
         if (d2 >= radiusSq) continue
-        val w = falloff(d2 / radiusSq)
+        val w = evalFalloff(d2 / radiusSq, settings.falloff)
         val n = Vec3(norm[b], norm[b + 1], norm[b + 2])
         avgNormal += n * w
         planeCenter += p * w
@@ -109,7 +118,8 @@ object SculptEngine {
       }
       if (weightSum <= 1e-5f) continue
       val clayNormal = avgNormal.normalized().let { if (it.lengthSq() > 1e-6f) it else safeNormal }
-      val clayOrigin = (planeCenter / weightSum) + clayNormal * (0.045f * strength * dirSign)
+      val avgPlanePoint = planeCenter / weightSum
+      val clayOrigin = avgPlanePoint + clayNormal * (0.045f * strength * dirSign)
 
       for (i in 0 until vCount) {
         val b = i * 3
@@ -118,7 +128,10 @@ object SculptEngine {
         val d2 = toCenter.lengthSq()
         if (d2 >= radiusSq) continue
         val t = d2 / radiusSq
-        val w = falloff(t) * strength
+        val maskFactor = if (vertexMask != null && i < vertexMask.size) (1f - vertexMask[i].coerceIn(0f, 1f)) else 1f
+        if (maskFactor <= 0.001f) continue
+        val baseW = evalFalloff(t, settings.falloff)
+        val w = baseW * strength * maskFactor
 
         val disp = when (settings.brush) {
           SculptBrush.DRAW -> clayNormal * (w * 0.08f * dirSign)
@@ -127,19 +140,40 @@ object SculptEngine {
             val flatten = clayNormal * (-planeDist * w * 0.55f)
             flatten + clayNormal * (w * 0.055f * dirSign)
           }
+          SculptBrush.CLAY_STRIPS -> {
+            val sharpW = baseW * baseW * strength * maskFactor
+            val planeDist = (p - clayOrigin).dot(clayNormal)
+            clayNormal * ((-planeDist * sharpW * 0.45f) + sharpW * 0.095f * dirSign)
+          }
+          SculptBrush.DRAW_SHARP -> {
+            val sharpW = baseW * baseW * baseW * strength * maskFactor
+            clayNormal * (-sharpW * 0.11f * dirSign) + toCenter * (sharpW * 0.12f)
+          }
           SculptBrush.INFLATE -> {
             val vn = Vec3(norm[b], norm[b + 1], norm[b + 2]).normalized().let {
               if (it.lengthSq() > 1e-6f) it else clayNormal
             }
             vn * (w * 0.075f * dirSign)
           }
-          SculptBrush.GRAB -> deltaVec * (falloff(t) * (0.65f + 0.55f * strength))
+          SculptBrush.GRAB -> deltaVec * (baseW * maskFactor * (0.65f + 0.55f * strength))
           SculptBrush.CREASE -> {
             val inward = clayNormal * (-w * 0.07f * dirSign)
             val radial = toCenter * (w * 0.22f)
             inward + radial
           }
           SculptBrush.PINCH -> toCenter * (w * 0.32f * dirSign)
+          SculptBrush.FLATTEN -> {
+            val planeDist = (p - avgPlanePoint).dot(clayNormal)
+            clayNormal * (-planeDist * w * 0.72f)
+          }
+          SculptBrush.SCRAPE -> {
+            val planeDist = (p - avgPlanePoint).dot(clayNormal)
+            if (planeDist * dirSign > 0f) {
+              clayNormal * (-planeDist * w * 0.80f)
+            } else {
+              Vec3.ZERO
+            }
+          }
           SculptBrush.SMOOTH -> {
             val nbrs = adjacency?.get(i)
             if (nbrs.isNullOrEmpty()) {
@@ -154,6 +188,7 @@ object SculptEngine {
               (avg - p) * (w * 0.58f)
             }
           }
+          SculptBrush.MASK -> Vec3.ZERO
         }
 
         val cid = clusterIds[i]
@@ -358,9 +393,97 @@ object SculptEngine {
     return accum
   }
 
-  private fun falloff(distSqNorm: Float): Float {
-    val u = (1f - distSqNorm).coerceIn(0f, 1f)
-    return u * u
+  /**
+   * Paints vertex mask weights in [0,1] (1 = fully protected from sculpting).
+   */
+  fun applyMaskStroke(
+    prim: MeshPrimitive,
+    currentMask: FloatArray?,
+    localHit: Vec3,
+    settings: SculptSettings,
+  ): FloatArray {
+    val vCount = prim.vertexCount
+    val out = if (currentMask != null && currentMask.size == vCount) currentMask.copyOf() else FloatArray(vCount)
+    val radius = settings.radius.coerceIn(0.08f, 4.0f)
+    val rSq = radius * radius
+    val delta = (if (settings.invert) -1f else 1f) * settings.strength.coerceIn(0.05f, 1f) * 0.6f
+    val centers = buildSymmetryCenters(localHit, Vec3.ZERO, Vec3.UP, settings)
+    for ((center, _, _) in centers) {
+      for (i in 0 until vCount) {
+        val b = i * 3
+        val dx = prim.positions[b] - center.x
+        val dy = prim.positions[b + 1] - center.y
+        val dz = prim.positions[b + 2] - center.z
+        val d2 = dx * dx + dy * dy + dz * dz
+        if (d2 >= rSq) continue
+        val w = evalFalloff(d2 / rSq, settings.falloff)
+        out[i] = (out[i] + delta * w).coerceIn(0f, 1f)
+      }
+    }
+    return out
+  }
+
+  fun invertMask(mask: FloatArray?, vertexCount: Int): FloatArray {
+    val out = FloatArray(vertexCount) { 1f }
+    if (mask != null) {
+      for (i in 0 until minOf(mask.size, vertexCount)) {
+        out[i] = (1f - mask[i].coerceIn(0f, 1f))
+      }
+    }
+    return out
+  }
+
+  fun clearMask(vertexCount: Int): FloatArray = FloatArray(vertexCount.coerceAtLeast(0))
+
+  /**
+   * Bounded Voxel Remesh for sculpting: uniform grid clustering + 1-pass Laplacian relaxation
+   * while strictly protecting MAX_ANDROID_VERTICES.
+   */
+  fun voxelRemesh(prim: MeshPrimitive, voxelSize: Float = 0.22f): MeshPrimitive {
+    if (prim.vertexCount < 4 || prim.triangleCount == 0 || !prim.bounds.isValid) return prim
+    val maxExtent = max(prim.bounds.size.x, max(prim.bounds.size.y, prim.bounds.size.z)).coerceAtLeast(1e-3f)
+    val safeSize = voxelSize.coerceIn(maxExtent / 40f, maxExtent / 3f)
+    val clustered = com.example.engine.modeling.ModifierStackEngine.applyVoxelClusterRemesh(prim, safeSize)
+    return com.example.engine.modeling.ModifierStackEngine.applySmooth(clustered, iterations = 1, factor = 0.28f)
+      .copy(id = "prim_vrem_${UUID.randomUUID().toString().take(8)}")
+  }
+
+  private fun buildSymmetryCenters(
+    hit: Vec3,
+    delta: Vec3,
+    normal: Vec3,
+    settings: SculptSettings,
+  ): List<Triple<Vec3, Vec3, Vec3>> {
+    val sx = if (settings.symmetryX && abs(hit.x) > 0.01f) listOf(1f, -1f) else listOf(1f)
+    val sy = if (settings.symmetryY && abs(hit.y) > 0.01f) listOf(1f, -1f) else listOf(1f)
+    val sz = if (settings.symmetryZ && abs(hit.z) > 0.01f) listOf(1f, -1f) else listOf(1f)
+    val list = ArrayList<Triple<Vec3, Vec3, Vec3>>(sx.size * sy.size * sz.size)
+    for (fx in sx) {
+      for (fy in sy) {
+        for (fz in sz) {
+          list.add(
+            Triple(
+              Vec3(hit.x * fx, hit.y * fy, hit.z * fz),
+              Vec3(delta.x * fx, delta.y * fy, delta.z * fz),
+              Vec3(normal.x * fx, normal.y * fy, normal.z * fz).normalized(),
+            )
+          )
+        }
+      }
+    }
+    return list
+  }
+
+  private fun evalFalloff(distSqNorm: Float, falloff: SculptFalloff): Float {
+    val d = sqrt(distSqNorm.coerceIn(0f, 1f))
+    val u = (1f - d).coerceIn(0f, 1f)
+    return when (falloff) {
+      SculptFalloff.SMOOTH -> u * u * (3f - 2f * u)
+      SculptFalloff.SPHERE -> sqrt((1f - d * d).coerceAtLeast(0f))
+      SculptFalloff.LINEAR -> u
+      SculptFalloff.SHARP -> u * u
+      SculptFalloff.CONSTANT -> 1f
+    }
   }
 
   private fun buildClusterMap(pos: FloatArray): IntArray {

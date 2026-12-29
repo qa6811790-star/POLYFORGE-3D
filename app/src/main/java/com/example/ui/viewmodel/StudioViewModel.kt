@@ -62,6 +62,7 @@ import com.example.engine.scene.CameraProjectionType
 import com.example.engine.scene.CameraSettings
 import com.example.engine.scene.LightSettings
 import com.example.engine.scene.LightType
+import com.example.engine.scene.MeshPrimitive
 import com.example.engine.scene.SceneEvaluator
 import kotlinx.coroutines.CancellationException
 import java.io.File
@@ -287,6 +288,12 @@ data class StudioUiState(
   // Separate companion app: POLYFORGE POWER ENGINE connection snapshot
   val powerEngineSnapshot: com.example.engine.power.PowerEngineSnapshot =
     com.example.engine.power.PowerEngineSnapshot(),
+  // Steps 29-34 Suite State
+  val modifierStacks: Map<String, List<com.example.engine.modeling.ModifierEntry>> = emptyMap(),
+  val modifierWarnings: List<String> = emptyList(),
+  val uvMapSets: Map<String, com.example.engine.modeling.UvMapSet> = emptyMap(),
+  val sculptMaskedCount: Int = 0,
+  val transformPivot: com.example.engine.modeling.TransformPivot = com.example.engine.modeling.TransformPivot.MEDIAN,
 ) {
   val activeWorkspaceConfig: com.example.engine.workspace.WorkspaceLayoutConfig
     get() = workspaceConfigs[activeWorkspace] ?: com.example.engine.workspace.WorkspaceManager.defaultConfig(activeWorkspace)
@@ -2042,7 +2049,16 @@ class StudioViewModel : ViewModel() {
     if (!state.sculptSettings.enabled) return
     val obj = state.sceneData.findObject(objectId) ?: return
     val prim = obj.primitives.firstOrNull() ?: return
-    val sculpted = SculptEngine.applyStroke(prim, localHit, localDelta, localNormal, state.sculptSettings)
+    if (state.sculptSettings.brush == com.example.engine.sculpt.SculptBrush.MASK) {
+      val prevMask = sculptVertexMasks[objectId]
+      val nextMask = SculptEngine.applyMaskStroke(prim, prevMask, localHit, state.sculptSettings)
+      sculptVertexMasks[objectId] = nextMask
+      val masked = nextMask.count { it > 0.05f }
+      _uiState.update { it.copy(sculptMaskedCount = masked) }
+      return
+    }
+    val mask = sculptVertexMasks[objectId]
+    val sculpted = SculptEngine.applyStroke(prim, localHit, localDelta, localNormal, state.sculptSettings, mask)
     if (sculpted === prim) return
     _uiState.update { s ->
       val objs = s.sceneData.objects.map { o ->
@@ -2409,18 +2425,37 @@ class StudioViewModel : ViewModel() {
     val state = _uiState.value
     val nextGraph = transform(state.nodeGraph)
     val activeMat = state.activeMaterial
-    val eval = activeMat?.let { NodeGraphEngine.evaluate(nextGraph, it) }
+    val eval = activeMat?.let { NodeGraphEngine.evaluate(nextGraph, it, bakeProceduralBitmaps = true) }
 
     var nextScene = state.sceneData
     if (activeMat != null && eval != null) {
+      var nextTextures = nextScene.textures
+      var resolvedTexId = eval.textureId
+      var resolvedNormId = eval.normalTextureId
+      eval.bakedColorBitmap?.let { bmp ->
+        val procId = "tex_proc_col_${activeMat.id}"
+        nextTextures = nextTextures + (procId to TextureAsset(id = procId, name = "Procedural Color", bitmap = bmp, version = (nextTextures[procId]?.version ?: 0) + 1))
+        resolvedTexId = procId
+      }
+      eval.bakedNormalBitmap?.let { bmp ->
+        val procId = "tex_proc_nrm_${activeMat.id}"
+        nextTextures = nextTextures + (procId to TextureAsset(id = procId, name = "Procedural Bump", bitmap = bmp, version = (nextTextures[procId]?.version ?: 0) + 1))
+        resolvedNormId = procId
+      }
       val updatedMat = activeMat.copy(
         baseColor = eval.baseColor,
         metallic = eval.metallic,
         roughness = eval.roughness,
         emissive = eval.emissive,
-        baseColorTextureId = eval.textureId,
+        baseColorTextureId = resolvedTexId,
+        normalTextureId = resolvedNormId,
+        normalScale = eval.normalScale,
+        unlit = eval.unlit,
       )
-      nextScene = nextScene.copy(materials = nextScene.materials + (activeMat.id to updatedMat))
+      nextScene = nextScene.copy(
+        materials = nextScene.materials + (activeMat.id to updatedMat),
+        textures = nextTextures,
+      )
     }
 
     // Apply live Geometry Displace node output to selected mesh safely from base snapshot
@@ -4384,6 +4419,260 @@ class StudioViewModel : ViewModel() {
     }
   }
 
+  // =========================================================================
+  // STEPS 29-34 — MODELING, NON-DESTRUCTIVE MODIFIERS, UV MAPS, SCULPT MASK
+  // =========================================================================
+
+  private val modifierBasePrimitives = mutableMapOf<String, List<MeshPrimitive>>()
+  private val sculptVertexMasks = mutableMapOf<String, FloatArray>()
+
+  fun addStackModifier(kind: com.example.engine.modeling.StackModifierKind) {
+    val obj = _uiState.value.selectedObject ?: return
+    if (obj.type != ObjectType.MESH || obj.primitives.isEmpty()) {
+      showStatus("Select a mesh object first")
+      return
+    }
+    modifierBasePrimitives.getOrPut(obj.id) { obj.primitives }
+    val defaultTarget = _uiState.value.sceneData.objects.firstOrNull { it.id != obj.id && it.type == ObjectType.MESH }?.id
+    val entry = com.example.engine.modeling.ModifierEntry(
+      kind = kind,
+      params = com.example.engine.modeling.StackModifierParams(
+        mirrorAxis = _uiState.value.pendingModifierAxis,
+        booleanTargetId = defaultTarget,
+      ),
+    )
+    val nextStack = _uiState.value.modifierStacks[obj.id].orEmpty() + entry
+    evaluateAndCommitModifierStack(obj.id, nextStack)
+    showStatus("Added ${kind.label} modifier")
+  }
+
+  fun toggleStackModifier(modifierId: String) {
+    val obj = _uiState.value.selectedObject ?: return
+    val nextStack = _uiState.value.modifierStacks[obj.id].orEmpty().map {
+      if (it.id == modifierId) it.copy(enabled = !it.enabled) else it
+    }
+    evaluateAndCommitModifierStack(obj.id, nextStack)
+  }
+
+  fun moveStackModifier(fromIndex: Int, toIndex: Int) {
+    val obj = _uiState.value.selectedObject ?: return
+    val stack = _uiState.value.modifierStacks[obj.id].orEmpty()
+    val reordered = com.example.engine.modeling.ModifierStackEngine.moveModifier(stack, fromIndex, toIndex)
+    evaluateAndCommitModifierStack(obj.id, reordered)
+  }
+
+  fun removeStackModifier(modifierId: String) {
+    val obj = _uiState.value.selectedObject ?: return
+    val nextStack = _uiState.value.modifierStacks[obj.id].orEmpty().filterNot { it.id == modifierId }
+    evaluateAndCommitModifierStack(obj.id, nextStack)
+  }
+
+  fun applyStackModifierPermanently(modifierId: String) {
+    val obj = _uiState.value.selectedObject ?: return
+    val stack = _uiState.value.modifierStacks[obj.id].orEmpty()
+    val target = stack.firstOrNull { it.id == modifierId } ?: return
+    val base = modifierBasePrimitives[obj.id] ?: obj.primitives
+    val evalSingle = com.example.engine.modeling.ModifierStackEngine.evaluateStack(
+      basePrimitives = base,
+      stack = listOf(target.copy(enabled = true, visibleInViewport = true)),
+      targetLookup = { id -> _uiState.value.sceneData.findObject(id) },
+    )
+    pushUndoSnapshot(_uiState.value.sceneData)
+    modifierBasePrimitives[obj.id] = evalSingle.primitives
+    val remaining = stack.filterNot { it.id == modifierId }
+    evaluateAndCommitModifierStack(obj.id, remaining)
+    showStatus("Applied ${target.kind.label} permanently")
+  }
+
+  private fun evaluateAndCommitModifierStack(objectId: String, nextStack: List<com.example.engine.modeling.ModifierEntry>) {
+    val state = _uiState.value
+    val base = modifierBasePrimitives[objectId] ?: state.sceneData.findObject(objectId)?.primitives ?: return
+    val result = com.example.engine.modeling.ModifierStackEngine.evaluateStack(
+      basePrimitives = base,
+      stack = nextStack,
+      targetLookup = { id -> state.sceneData.findObject(id) },
+    )
+    if (nextStack.isEmpty()) modifierBasePrimitives.remove(objectId)
+    _uiState.update { st ->
+      val nextStacks = if (nextStack.isEmpty()) st.modifierStacks - objectId else st.modifierStacks + (objectId to nextStack)
+      val nextObjs = st.sceneData.objects.map { o ->
+        if (o.id == objectId) o.copy(primitives = result.primitives) else o
+      }
+      st.copy(
+        modifierStacks = nextStacks,
+        modifierWarnings = result.warnings,
+        sceneData = st.sceneData.copy(objects = nextObjs),
+        hasUnsavedChanges = true,
+      )
+    }
+  }
+
+  fun runLoopCut() = editSelectedPrimaryPrimitive("Loop Cut") { prim ->
+    com.example.engine.modeling.AdvancedModelingOps.loopCut(prim, com.example.engine.modeling.CutAxis.Y, cuts = 1)
+  }
+
+  fun runExtrudeRegion() = editSelectedPrimaryPrimitive("Extrude Region") { prim ->
+    com.example.engine.modeling.AdvancedModelingOps.extrudeRegion(prim, _uiState.value.selectedFaces, 0.28f).first
+  }
+
+  fun runSpinTool() = editSelectedPrimaryPrimitive("Spin 8x") { prim ->
+    com.example.engine.modeling.AdvancedModelingOps.spinTool(prim, com.example.engine.modeling.CutAxis.Y, steps = 8, angleDeg = 360f)
+  }
+
+  fun runMeshCleanup() {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val (cleaned, removed) = com.example.engine.modeling.MeshEditingEngine.cleanupMesh(prim)
+    replaceSelectedPrimaryPrimitive(cleaned, "Cleanup removed $removed degenerate/dup tris")
+  }
+
+  fun runMergeByDistance() {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val (welded, merged) = com.example.engine.modeling.MeshEditingEngine.mergeByDistance(prim, 0.01f)
+    replaceSelectedPrimaryPrimitive(welded, "Merged $merged coincident vertices")
+  }
+
+  fun runRecalculateNormals() = editSelectedPrimaryPrimitive("Recalculate Normals") { prim ->
+    com.example.engine.modeling.MeshEditingEngine.recalculateNormals(prim)
+  }
+
+  fun runFlipNormals() = editSelectedPrimaryPrimitive("Flip Normals") { prim ->
+    com.example.engine.modeling.MeshEditingEngine.flipNormals(prim, _uiState.value.selectedFaces)
+  }
+
+  fun runValidateSelectedMesh() {
+    val prim = _uiState.value.selectedObject?.primitives?.firstOrNull() ?: return
+    val report = com.example.engine.modeling.AdvancedModelingOps.validateMesh(prim)
+    showStatus(report.summary)
+  }
+
+  fun linkedDuplicateSelected() {
+    val src = _uiState.value.selectedObject ?: return
+    if (src.type != ObjectType.MESH || src.primitives.isEmpty()) return
+    pushUndoSnapshot(_uiState.value.sceneData)
+    val dup = src.copy(
+      id = "obj_lnk_${UUID.randomUUID().toString().take(8)}",
+      name = "${src.name} Linked",
+      transform = src.transform.copy(position = src.transform.position + Vec3(1.2f, 0f, 0f)),
+    )
+    _uiState.update { st ->
+      st.copy(
+        sceneData = st.sceneData.copy(objects = st.sceneData.objects + dup),
+        selectedObjectId = dup.id,
+        selectedObjectIds = setOf(dup.id),
+        hasUnsavedChanges = true,
+      )
+    }
+    showStatus("Created linked duplicate '${dup.name}'")
+  }
+
+  private fun editSelectedPrimaryPrimitive(label: String, fn: (MeshPrimitive) -> MeshPrimitive) {
+    val obj = _uiState.value.selectedObject ?: return
+    if (obj.type != ObjectType.MESH || obj.primitives.isEmpty()) return
+    val next = fn(obj.primitives.first())
+    replaceSelectedPrimaryPrimitive(next, "$label (${next.triangleCount} tris)")
+  }
+
+  private fun replaceSelectedPrimaryPrimitive(nextPrim: MeshPrimitive, message: String) {
+    val obj = _uiState.value.selectedObject ?: return
+    pushUndoSnapshot(_uiState.value.sceneData)
+    modifierBasePrimitives.remove(obj.id)
+    _uiState.update { st ->
+      st.copy(
+        sceneData = st.sceneData.copy(
+          objects = st.sceneData.objects.map { o ->
+            if (o.id == obj.id) o.copy(primitives = listOf(nextPrim) + o.primitives.drop(1)) else o
+          }
+        ),
+        hasUnsavedChanges = true,
+      )
+    }
+    showStatus(message)
+  }
+
+  fun projectSelectedUvs(kind: com.example.engine.modeling.UvProjectionKind) {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val newUvs = com.example.engine.modeling.UvEditorEngine.projectUvs(prim, kind)
+    val nextPrim = prim.copy(id = "${prim.id}_uv_${UUID.randomUUID().toString().take(8)}", uvs = newUvs)
+    replaceSelectedPrimaryPrimitive(nextPrim, "Applied ${kind.label}")
+  }
+
+  fun packSelectedUvs() {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val uvs = prim.uvs ?: return
+    val packed = com.example.engine.modeling.UvEditorEngine.packUvIslands(prim, uvs, 0.025f)
+    replaceSelectedPrimaryPrimitive(prim.copy(id = "${prim.id}_pk_${UUID.randomUUID().toString().take(8)}", uvs = packed), "Packed UV islands")
+  }
+
+  fun stitchSelectedUvs() {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val uvs = prim.uvs ?: return
+    val (stitched, count) = com.example.engine.modeling.UvEditorEngine.stitchUvs(uvs, _uiState.value.selectedVertices)
+    replaceSelectedPrimaryPrimitive(prim.copy(id = "${prim.id}_st_${UUID.randomUUID().toString().take(8)}", uvs = stitched), "Stitched $count UV verts")
+  }
+
+  fun createUvMap() {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val currentUvs = prim.uvs ?: FloatArray(prim.vertexCount * 2)
+    val existing = _uiState.value.uvMapSets[obj.id] ?: com.example.engine.modeling.UvMapSet(
+      activeMap = "UVMap",
+      maps = mapOf("UVMap" to currentUvs.copyOf()),
+    )
+    val nextSet = existing.createMap("UVMap_${existing.maps.size + 1}", currentUvs)
+    _uiState.update { it.copy(uvMapSets = it.uvMapSets + (obj.id to nextSet)) }
+    showStatus("Created UV map '${nextSet.activeMap}'")
+  }
+
+  fun switchUvMap(mapName: String) {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val existing = _uiState.value.uvMapSets[obj.id] ?: return
+    val targetUvs = existing.maps[mapName] ?: return
+    val saved = existing.copy(
+      activeMap = mapName,
+      maps = existing.maps + (existing.activeMap to (prim.uvs?.copyOf() ?: FloatArray(prim.vertexCount * 2))),
+    )
+    _uiState.update { st ->
+      st.copy(
+        uvMapSets = st.uvMapSets + (obj.id to saved),
+        sceneData = st.sceneData.copy(
+          objects = st.sceneData.objects.map { o ->
+            if (o.id == obj.id) o.copy(primitives = listOf(prim.copy(id = "${prim.id}_sw_${UUID.randomUUID().toString().take(6)}", uvs = targetUvs.copyOf())) + o.primitives.drop(1)) else o
+          }
+        ),
+      )
+    }
+  }
+
+  fun voxelRemeshSelectedForSculpt() {
+    val obj = _uiState.value.selectedObject ?: return
+    if (obj.type != ObjectType.MESH || obj.primitives.isEmpty()) return
+    val prim = obj.primitives.first()
+    val remeshed = SculptEngine.voxelRemesh(prim, 0.22f)
+    replaceSelectedPrimaryPrimitive(remeshed, "Voxel remesh: ${remeshed.vertexCount} verts • ${remeshed.triangleCount} tris")
+  }
+
+  fun invertSculptMask() {
+    val obj = _uiState.value.selectedObject ?: return
+    val prim = obj.primitives.firstOrNull() ?: return
+    val next = SculptEngine.invertMask(sculptVertexMasks[obj.id], prim.vertexCount)
+    sculptVertexMasks[obj.id] = next
+    _uiState.update { it.copy(sculptMaskedCount = next.count { v -> v > 0.05f }) }
+    showStatus("Inverted sculpt mask")
+  }
+
+  fun clearSculptMask() {
+    val obj = _uiState.value.selectedObject ?: return
+    sculptVertexMasks.remove(obj.id)
+    _uiState.update { it.copy(sculptMaskedCount = 0) }
+    showStatus("Cleared sculpt mask")
+  }
+
   override fun onCleared() {
     autoSaveJob?.cancel()
     playbackJob?.cancel()
@@ -4411,6 +4700,8 @@ class StudioViewModel : ViewModel() {
     undoStack.clear()
     redoStack.clear()
     nodeBaseMeshes.clear()
+    modifierBasePrimitives.clear()
+    sculptVertexMasks.clear()
     compSourceBitmap = null
     super.onCleared()
   }
