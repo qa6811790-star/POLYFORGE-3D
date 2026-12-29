@@ -2,7 +2,10 @@ package com.example
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.example.engine.ai3d.Ai3DFormat
+import com.example.engine.ai3d.Ai3DGeneratedAsset
 import com.example.engine.diagnostics.CrashLogger
+import com.example.engine.gltf.GltfImportResult
 import com.example.engine.math.AABB
 import com.example.engine.math.Mat4
 import com.example.engine.math.Ray
@@ -338,6 +341,89 @@ class PrimitiveStabilityTest {
       assertTrue(remaining.last().readText().contains("POLYFORGE Diagnostic Report"))
     } finally {
       tmpDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun spherePrimitiveArrayGenerationProducesExactTopologyAndUnitUvs() {
+    val sphere = PrimitiveGeometry.createSphere(0.6f, 20, 32, "mat_sphere")
+    assertPrimitiveValid("sphere_default", sphere)
+    assertEquals(21 * 33, sphere.vertexCount)
+    assertEquals(20 * 32 * 2, sphere.triangleCount)
+    assertEquals("mat_sphere", sphere.materialId)
+    val uvs = sphere.uvs!!
+    assertEquals(sphere.vertexCount * 2, uvs.size)
+    for (uv in uvs) {
+      assertTrue("Sphere UV out of [0,1]: $uv", uv in 0f..1f)
+    }
+  }
+
+  @Test
+  fun transformSelectedUvsSanitizesNullShortNaNAndInfiniteUvsWithUniqueIds() {
+    val vm = StudioViewModel()
+    val positions = floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f)
+    val normals = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f)
+    val indices = intArrayOf(0, 1, 2)
+    val cases = listOf<FloatArray?>(
+      null,
+      floatArrayOf(0.5f),
+      floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 1e9f, -1e9f, 0.25f),
+    )
+    val ops = listOf("BOX_PROJECT", "ROTATE_90", "FLIP_U", "FLIP_V", "SCALE_UP", "SCALE_DOWN")
+
+    cases.forEachIndexed { caseIdx, badUvs ->
+      val objId = "uv_san_$caseIdx"
+      val prim = MeshPrimitive(
+        id = "prim_uv_$caseIdx",
+        positions = positions.copyOf(),
+        normals = normals.copyOf(),
+        uvs = badUvs?.copyOf(),
+        indices = indices.copyOf(),
+      )
+      val obj = SceneObject(
+        id = objId,
+        name = "BadUvMesh$caseIdx",
+        type = ObjectType.MESH,
+        primitives = listOf(prim),
+      )
+      val importResult = GltfImportResult.Success(
+        rootObjectId = objId,
+        fileName = "uv_case_$caseIdx.glb",
+        objects = listOf(obj),
+        materials = emptyMap(),
+        textures = emptyMap(),
+        animations = emptyList(),
+        skins = emptyMap(),
+        worldBounds = prim.bounds,
+        vertexCount = prim.vertexCount,
+        triangleCount = prim.triangleCount,
+        materialCount = 0,
+        textureCount = 0,
+      )
+      vm.importAi3DToScene(
+        Ai3DGeneratedAsset(
+          jobId = "job_$caseIdx",
+          prompt = "uv test",
+          format = Ai3DFormat.GLB,
+          modelBytes = ByteArray(0),
+          fileName = "uv_case_$caseIdx.glb",
+          importResult = importResult,
+          previewThumbnail = null,
+        ),
+      )
+
+      val seenIds = mutableSetOf<String>()
+      for (op in ops) {
+        vm.transformSelectedUvs(op)
+        val updated = vm.uiState.value.selectedObject!!.primitives.first()
+        assertTrue("Expected unique primitive ID for case $caseIdx op $op", seenIds.add(updated.id))
+        val outUvs = updated.uvs!!
+        assertEquals(prim.vertexCount * 2, outUvs.size)
+        for (v in outUvs) {
+          assertTrue("UV must be finite for case $caseIdx op $op (got $v)", v.isFinite())
+          assertTrue("UV must be clamped within [-10000, 10000] (got $v)", v in -10000f..10000f)
+        }
+      }
     }
   }
 }

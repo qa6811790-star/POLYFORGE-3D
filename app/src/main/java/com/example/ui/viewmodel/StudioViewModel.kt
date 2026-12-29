@@ -982,8 +982,23 @@ class StudioViewModel : ViewModel() {
         roughness = 0.42f,
       )
       val prim = PrimitiveGeometry.createPrimitive(kind, mat.id)
-      if (prim.vertexCount <= 0 || prim.triangleCount <= 0 || !prim.bounds.isValid) {
-        throw IllegalStateException("Generated invalid geometry for $baseName")
+      // Validate every attribute before the mesh enters scene state / the GL renderer.
+      // A valid AABB alone is not enough: malformed indices or UVs can fail later in drawing.
+      val expectedPositionFloats = prim.vertexCount.toLong() * 3L
+      val expectedUvFloats = prim.vertexCount.toLong() * 2L
+      val validAttributes =
+        prim.vertexCount > 0 &&
+          prim.triangleCount > 0 &&
+          expectedPositionFloats == prim.positions.size.toLong() &&
+          expectedPositionFloats == prim.normals.size.toLong() &&
+          (prim.uvs == null || expectedUvFloats == prim.uvs.size.toLong()) &&
+          prim.positions.all { it.isFinite() } &&
+          prim.normals.all { it.isFinite() } &&
+          (prim.uvs == null || prim.uvs.all { it.isFinite() }) &&
+          prim.indices.size % 3 == 0 &&
+          prim.indices.all { it >= 0 && it < prim.vertexCount }
+      if (!validAttributes || !prim.bounds.isValid) {
+        throw IllegalStateException("Generated invalid geometry for $baseName (v=${prim.vertexCount}, i=${prim.indices.size})")
       }
       val yOffset = when (kind) {
         PrimitiveKind.PLANE -> 0.01f
@@ -4117,7 +4132,10 @@ class StudioViewModel : ViewModel() {
     val updatedPrims = obj.primitives.map { prim ->
       val vCount = prim.vertexCount
       val srcUv = prim.uvs
-      val uv = if (srcUv != null && srcUv.size >= vCount * 2) srcUv.copyOf() else FloatArray(vCount * 2)
+      val uv = FloatArray(vCount * 2) { i ->
+        val raw = srcUv?.getOrNull(i) ?: 0f
+        if (raw.isFinite()) raw.coerceIn(-10000f, 10000f) else 0f
+      }
       when (op) {
         "BOX_PROJECT" -> {
           for (i in 0 until vCount) {
@@ -4161,7 +4179,12 @@ class StudioViewModel : ViewModel() {
           }
         }
       }
-      prim.copy(id = "${prim.id}_uv_${System.nanoTime() and 0xFFFF}", uvs = uv)
+      // Never persist NaN / Infinity into a mesh: the UV editor and GPU vertex
+      // attribute path both consume these values on subsequent frames.
+      for (i in uv.indices) {
+        uv[i] = if (uv[i].isFinite()) uv[i].coerceIn(-10000f, 10000f) else 0f
+      }
+      prim.copy(id = "${prim.id}_uv_${UUID.randomUUID().toString().take(8)}", uvs = uv)
     }
     _uiState.update { st ->
       st.copy(

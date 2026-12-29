@@ -498,6 +498,7 @@ fun EmbeddedUvEditor(
       } else {
         Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
           val w = size.width; val h = size.height
+          if (w <= 0f || h <= 0f) return@Canvas
           // Draw unit UV grid
           for (i in 0..4) {
             val f = i / 4f
@@ -513,12 +514,25 @@ fun EmbeddedUvEditor(
             val b = t * 3
             val i0 = idxs[b]; val i1 = idxs[b + 1]; val i2 = idxs[b + 2]
             if (i0 in 0 until vCount && i1 in 0 until vCount && i2 in 0 until vCount) {
-              val p0 = Offset(uvs[i0 * 2] * w, (1f - uvs[i0 * 2 + 1]) * h)
-              val p1 = Offset(uvs[i1 * 2] * w, (1f - uvs[i1 * 2 + 1]) * h)
-              val p2 = Offset(uvs[i2 * 2] * w, (1f - uvs[i2 * 2 + 1]) * h)
-              drawLine(StudioOrange.copy(alpha = 0.72f), p0, p1, 1.1f)
-              drawLine(StudioOrange.copy(alpha = 0.72f), p1, p2, 1.1f)
-              drawLine(StudioOrange.copy(alpha = 0.72f), p2, p0, 1.1f)
+              // Imported / edited UVs can be corrupt. Ignore non-finite coordinates
+              // and bound preview coordinates so a bad UV cannot overflow Canvas math.
+              val raw = floatArrayOf(
+                uvs[i0 * 2], uvs[i0 * 2 + 1],
+                uvs[i1 * 2], uvs[i1 * 2 + 1],
+                uvs[i2 * 2], uvs[i2 * 2 + 1],
+              )
+              if (raw.all { it.isFinite() }) {
+                fun uvPoint(u: Float, v: Float): Offset = Offset(
+                  u.coerceIn(-4f, 5f) * w,
+                  (1f - v.coerceIn(-4f, 5f)) * h,
+                )
+                val p0 = uvPoint(raw[0], raw[1])
+                val p1 = uvPoint(raw[2], raw[3])
+                val p2 = uvPoint(raw[4], raw[5])
+                drawLine(StudioOrange.copy(alpha = 0.72f), p0, p1, 1.1f)
+                drawLine(StudioOrange.copy(alpha = 0.72f), p1, p2, 1.1f)
+                drawLine(StudioOrange.copy(alpha = 0.72f), p2, p0, 1.1f)
+              }
             }
             t++
           }

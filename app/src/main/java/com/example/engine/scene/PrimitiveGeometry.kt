@@ -80,45 +80,64 @@ object PrimitiveGeometry {
     val safeRadius = safeDim(radius, 0.6f)
     val safeRings = safeSegs(rings, 2)
     val safeSectors = safeSegs(sectors, 3)
-    val posList = ArrayList<Float>((safeRings + 1) * (safeSectors + 1) * 3)
-    val normList = ArrayList<Float>((safeRings + 1) * (safeSectors + 1) * 3)
-    val uvList = ArrayList<Float>((safeRings + 1) * (safeSectors + 1) * 2)
-    val idxList = ArrayList<Int>(safeRings * safeSectors * 6)
+    // Segment limits above keep these products small and prevent integer overflow.
+    // Primitive generation uses primitive arrays (rather than boxed ArrayList<Float>)
+    // to reduce allocation pressure on Android devices.
+    val rowSize = safeSectors + 1
+    val vertexCount = (safeRings + 1) * rowSize
+    val positions = FloatArray(vertexCount * 3)
+    val normals = FloatArray(vertexCount * 3)
+    val uvs = FloatArray(vertexCount * 2)
+    val indices = IntArray(safeRings * safeSectors * 6)
+    val twoPi = 2f * PI.toFloat()
 
+    var vertex = 0
     for (r in 0..safeRings) {
       val v = r.toFloat() / safeRings
       val phi = v * PI.toFloat()
       val sinPhi = sin(phi)
       val cosPhi = cos(phi)
-      for (s in 0..safeSectors) {
-        val u = s.toFloat() / safeSectors
-        val theta = u * 2f * PI.toFloat()
+      for (sector in 0..safeSectors) {
+        val u = sector.toFloat() / safeSectors
+        val theta = u * twoPi
         val nx = cos(theta) * sinPhi
         val ny = cosPhi
         val nz = sin(theta) * sinPhi
-        posList.add(nx * safeRadius); posList.add(ny * safeRadius); posList.add(nz * safeRadius)
-        normList.add(nx); normList.add(ny); normList.add(nz)
-        uvList.add(u); uvList.add(v)
+        val p = vertex * 3
+        val t = vertex * 2
+        positions[p] = nx * safeRadius
+        positions[p + 1] = ny * safeRadius
+        positions[p + 2] = nz * safeRadius
+        normals[p] = nx
+        normals[p + 1] = ny
+        normals[p + 2] = nz
+        uvs[t] = u
+        uvs[t + 1] = v
+        vertex++
       }
     }
 
-    val stride = safeSectors + 1
-    for (r in 0 until safeRings) {
-      for (s in 0 until safeSectors) {
-        val a = r * stride + s
-        val b = a + stride
+    var out = 0
+    for (ring in 0 until safeRings) {
+      for (sector in 0 until safeSectors) {
+        val a = ring * rowSize + sector
+        val b = a + rowSize
         val c = b + 1
         val d = a + 1
-        idxList.add(a); idxList.add(d); idxList.add(b)
-        idxList.add(d); idxList.add(c); idxList.add(b)
+        indices[out++] = a
+        indices[out++] = d
+        indices[out++] = b
+        indices[out++] = d
+        indices[out++] = c
+        indices[out++] = b
       }
     }
 
     return MeshPrimitive(
-      positions = posList.toFloatArray(),
-      normals = normList.toFloatArray(),
-      uvs = uvList.toFloatArray(),
-      indices = idxList.toIntArray(),
+      positions = positions,
+      normals = normals,
+      uvs = uvs,
+      indices = indices,
       materialId = materialId,
     )
   }
