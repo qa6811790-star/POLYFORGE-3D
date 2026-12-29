@@ -25,7 +25,15 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Checkroom
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.DirectionsRun
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -63,6 +71,19 @@ fun StudioWorkspaceBar(
   onOpenAiHub: () -> Unit,
   onOpenRender: () -> Unit,
   onOpenImportExport: () -> Unit,
+  onOpenGeoNodes: () -> Unit = {},
+  onOpenProcedural: () -> Unit = {},
+  onOpenMaterialLibrary: () -> Unit = {},
+  onOpenAnimationWorkspace: () -> Unit = {},
+  onOpenFacial: () -> Unit = {},
+  onOpenHair: () -> Unit = {},
+  onOpenCharAnim: () -> Unit = {},
+  onOpenCloth: () -> Unit = {},
+  onOpenFluid: () -> Unit = {},
+  onOpenVfxStudio: () -> Unit = {},
+  onOpenCameraRig: () -> Unit = {},
+  onOpenPlugins: () -> Unit = {},
+  onOpenCloudCollab: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   Box(modifier = modifier.fillMaxWidth().background(StudioBg.copy(alpha = 0.94f))) {
@@ -83,6 +104,19 @@ fun StudioWorkspaceBar(
       WorkspaceChip(Icons.Rounded.VideoLibrary, "Video", onOpenVideoEditor, "ws_video_button", highlight = false)
       WorkspaceChip(Icons.Rounded.AutoAwesomeMosaic, "Comp", onOpenCompositor, "ws_comp_button", highlight = false)
       WorkspaceChip(Icons.Rounded.Hub, "Nodes", onOpenNodes, "ws_nodes_button", highlight = false)
+      WorkspaceChip(Icons.Rounded.AutoAwesomeMosaic, "Geo", onOpenGeoNodes, "ws_geonodes_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.Inventory2, "Gen", onOpenProcedural, "ws_procedural_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.Layers, "MatLib", onOpenMaterialLibrary, "ws_matlib_button", highlight = false)
+      WorkspaceChip(Icons.Rounded.MovieCreation, "AnimEd", onOpenAnimationWorkspace, "ws_anim_ws_button", highlight = false)
+      WorkspaceChip(Icons.Rounded.Face, "Face", onOpenFacial, "ws_facial_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.AutoFixHigh, "Hair", onOpenHair, "ws_hair_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.DirectionsRun, "Char", onOpenCharAnim, "ws_char_anim_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.Checkroom, "Cloth", onOpenCloth, "ws_cloth_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.WaterDrop, "Fluid", onOpenFluid, "ws_fluid_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.AutoAwesome, "VfxFX", onOpenVfxStudio, "ws_vfx_studio_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.Videocam, "CamRig", onOpenCameraRig, "ws_camrig_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.Extension, "Plugins", onOpenPlugins, "ws_plugins_button", highlight = true)
+      WorkspaceChip(Icons.Rounded.Cloud, "Cloud", onOpenCloudCollab, "ws_cloud_button", highlight = true)
       WorkspaceChip(Icons.Rounded.AutoAwesome, "AI 3D", onOpenAi3D, "ws_ai3d_button", highlight = false)
       WorkspaceChip(Icons.Rounded.MovieCreation, "Render", onOpenRender, "ws_render_button", highlight = false)
     }

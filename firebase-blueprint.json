@@ -1,0 +1,158 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public display profile for a signed-in POLYFORGE collaborator (no PII).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "displayName": { "type": "string", "description": "Display name shown to collaborators" },
+        "photoUrl": { "type": "string", "description": "Optional avatar URL" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set with FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Owner-only PII record containing email and sync metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "email": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "createdAt", "updatedAt"]
+    },
+    "CloudProject": {
+      "title": "CloudProject",
+      "description": "Collaborative POLYFORGE 3D project document with RBAC membership and optimistic version tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "sceneJson": { "type": "string" },
+        "version": { "type": "integer" },
+        "checksum": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["private", "shared"] },
+        "memberUids": { "type": "array" },
+        "memberRoles": { "type": "object" },
+        "lastModifiedBy": { "type": "string" },
+        "lastModifiedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "description",
+        "sceneJson",
+        "version",
+        "checksum",
+        "visibility",
+        "memberUids",
+        "memberRoles",
+        "lastModifiedBy",
+        "lastModifiedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectVersion": {
+      "title": "ProjectVersion",
+      "description": "Immutable version snapshot under a collaborative project.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "version": { "type": "integer" },
+        "summary": { "type": "string" },
+        "checksum": { "type": "string" },
+        "sceneJson": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "authorName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "memberUids", "version", "summary", "checksum", "sceneJson", "authorUid", "authorName", "createdAt"]
+    },
+    "ActivityEntry": {
+      "title": "ActivityEntry",
+      "description": "Audit log entry for a collaborative project.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "action": { "type": "string" },
+        "detail": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "memberUids", "action", "detail", "actorUid", "actorName", "createdAt"]
+    },
+    "ProjectInvite": {
+      "title": "ProjectInvite",
+      "description": "Collaborator invitation for a cloud project.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "inviterName": { "type": "string" },
+        "inviteeEmail": { "type": "string" },
+        "role": { "type": "string", "enum": ["editor", "viewer"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "projectName", "inviterName", "inviteeEmail", "role", "status", "createdAt", "updatedAt"]
+    },
+    "SharedAsset": {
+      "title": "SharedAsset",
+      "description": "Reusable 3D preset or material shared across POLYFORGE accounts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "ownerName": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "payloadJson": { "type": "string" },
+        "isShared": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ownerName", "name", "category", "payloadJson", "isShared", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public collaborator display profiles isolated per user for writes."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-only PII document containing email."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/CloudProject" },
+      "description": "Collaborative POLYFORGE projects scoped to ownerId and memberUids."
+    },
+    "/projects/{projectId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/ProjectVersion" },
+      "description": "Immutable version snapshots with denormalized memberUids."
+    },
+    "/projects/{projectId}/activity/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityEntry" },
+      "description": "Append-only collaboration activity log with denormalized memberUids."
+    },
+    "/projects/{projectId}/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/ProjectInvite" },
+      "description": "Project collaborator invitations."
+    },
+    "/sharedAssets/{assetId}": {
+      "schema": { "$ref": "#/entities/SharedAsset" },
+      "description": "Shared material/mesh/preset library with owner write isolation."
+    }
+  }
+}

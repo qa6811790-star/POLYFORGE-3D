@@ -305,7 +305,7 @@ object GltfExporter {
         val sIdx = samplers.length()
         val interp = when (track.interpolation) {
           AnimationInterpolation.STEP -> "STEP"
-          AnimationInterpolation.CUBICSPLINE -> "LINEAR" // normalized safely for interoperability
+          AnimationInterpolation.CUBICSPLINE, AnimationInterpolation.BEZIER -> "LINEAR" // normalized safely for interoperability
           AnimationInterpolation.LINEAR -> "LINEAR"
         }
         samplers.put(JSONObject().apply {

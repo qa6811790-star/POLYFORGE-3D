@@ -108,6 +108,14 @@ fun NodeEditorSheet(
   onDisconnectInput: (toNodeId: String, toSocket: String) -> Unit,
   onSaveGraph: () -> Unit,
   onLoadGraph: () -> Unit,
+  materials: Map<String, com.example.engine.scene.MaterialData> = emptyMap(),
+  activeMaterialId: String? = null,
+  hasSelectedFaces: Boolean = false,
+  errorBanner: String? = null,
+  onSelectMaterial: (String) -> Unit = {},
+  onGroupNodes: (Set<String>, String) -> Unit = { _, _ -> },
+  onUngroupNodes: (String) -> Unit = {},
+  onAssignToFaces: () -> Unit = {},
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   var selectedNodeId by remember { mutableStateOf<String?>(graph.nodes.firstOrNull()?.id) }
@@ -117,6 +125,7 @@ fun NodeEditorSheet(
   var zoom by remember { mutableFloatStateOf(0.88f) }
   var searchQuery by remember { mutableStateOf("") }
   var showPropsPanel by remember { mutableStateOf(true) }
+  var selectedGroupIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
   val selectedNode = graph.nodes.firstOrNull { it.id == selectedNodeId }
   val nodeWidthDp = 158f
@@ -169,6 +178,74 @@ fun NodeEditorSheet(
         }
         IconButton(onClick = onDismiss) {
           Icon(Icons.Rounded.Close, contentDescription = "Close", tint = StudioTextSecondary, modifier = Modifier.size(20.dp))
+        }
+      }
+
+      // Multi-material slot switcher + Assign to Selected Faces + Group action
+      if (materials.isNotEmpty()) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(StudioSurface)
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          materials.values.forEach { m ->
+            val sel = m.id == activeMaterialId
+            Box(
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (sel) StudioOrangeDim else StudioSurfaceElevated)
+                .border(1.dp, if (sel) StudioOrange else StudioBorder, RoundedCornerShape(6.dp))
+                .clickable { onSelectMaterial(m.id) }
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            ) {
+              Text(m.name, style = MaterialTheme.typography.labelSmall, color = if (sel) StudioOrange else StudioTextPrimary)
+            }
+          }
+          if (hasSelectedFaces) {
+            Box(
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(6.dp))
+                .background(StudioOrange)
+                .clickable(onClick = onAssignToFaces)
+                .padding(horizontal = 9.dp, vertical = 5.dp)
+                .testTag("node_assign_faces_button"),
+            ) {
+              Text("Assign Faces", style = MaterialTheme.typography.labelSmall, color = StudioBgDeep)
+            }
+          }
+          if (selectedGroupIds.isNotEmpty()) {
+            Box(
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(6.dp))
+                .background(StudioBlue.copy(alpha = 0.25f))
+                .clickable {
+                  onGroupNodes(selectedGroupIds, "Shader Group")
+                  selectedGroupIds = emptySet()
+                }
+                .padding(horizontal = 9.dp, vertical = 5.dp)
+                .testTag("node_group_button"),
+            ) {
+              Text("Group (${selectedGroupIds.size})", style = MaterialTheme.typography.labelSmall, color = StudioBlue)
+            }
+          }
+        }
+      }
+
+      if (errorBanner != null) {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(StudioDanger.copy(alpha = 0.2f))
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        ) {
+          Text(errorBanner, style = StudioMonoStyle, color = StudioDanger)
         }
       }
 
@@ -396,6 +473,22 @@ fun NodeEditorSheet(
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color(node.colorRgb[0], node.colorRgb[1], node.colorRgb[2], 1f)),
                 )
+              } else if (node.type == NodeType.NOISE_TEXTURE || node.type == NodeType.VORONOI_TEXTURE || node.type == NodeType.GRADIENT_TEXTURE) {
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .height((20 * zoom).dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(
+                      Brush.horizontalGradient(
+                        listOf(
+                          Color(node.secondaryColorRgb[0], node.secondaryColorRgb[1], node.secondaryColorRgb[2], 1f),
+                          Color(node.colorRgb[0], node.colorRgb[1], node.colorRgb[2], 1f),
+                        )
+                      )
+                    ),
+                )
               } else if (node.type == NodeType.VALUE_INPUT || node.type == NodeType.GEOMETRY_DISPLACE || node.type == NodeType.MATH_NODE) {
                 Text(
                   text = if (node.type == NodeType.MATH_NODE) "${node.mathOp.label} (${String.format("%.2f", node.value)})" else String.format("%.2f", node.value),
@@ -425,6 +518,24 @@ fun NodeEditorSheet(
             )
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
               if (selectedNode != null && selectedNode.type != NodeType.MATERIAL_OUTPUT) {
+                if (selectedNode.type == NodeType.GROUP_FRAME && selectedNode.groupName != null) {
+                  Button(
+                    onClick = { onUngroupNodes(selectedNode.groupName) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StudioSurfaceElevated, contentColor = StudioBlue),
+                    modifier = Modifier.height(30.dp),
+                  ) { Text("Ungroup", style = MaterialTheme.typography.labelSmall) }
+                } else if (selectedNode.type != NodeType.GROUP_FRAME) {
+                  Button(
+                    onClick = {
+                      selectedGroupIds = if (selectedNode.id in selectedGroupIds) selectedGroupIds - selectedNode.id else selectedGroupIds + selectedNode.id
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                      containerColor = if (selectedNode.id in selectedGroupIds) StudioBlue.copy(alpha = 0.25f) else StudioSurfaceElevated,
+                      contentColor = StudioBlue,
+                    ),
+                    modifier = Modifier.height(30.dp),
+                  ) { Text(if (selectedNode.id in selectedGroupIds) "Grouped✓" else "+Group", style = MaterialTheme.typography.labelSmall) }
+                }
                 IconButton(onClick = { onDuplicateNode(selectedNode.id) }) {
                   Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplicate node", tint = StudioTextPrimary, modifier = Modifier.size(18.dp))
                 }

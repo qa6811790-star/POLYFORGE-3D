@@ -292,6 +292,12 @@ data class MaterialData(
   val alphaMode: AlphaMode = AlphaMode.OPAQUE,
   val alphaCutoff: Float = 0.5f,
   val unlit: Boolean = false,
+  val specular: Float = 0.5f,
+  val heightScale: Float = 0f,
+  val heightTextureId: String? = null,
+  val aoStrength: Float = 1.0f,
+  val aoTextureId: String? = null,
+  val category: String = "Custom",
 ) {
   val opacity: Float get() = baseColor.getOrElse(3) { 1f }
 
@@ -310,7 +316,13 @@ data class MaterialData(
       doubleSided == other.doubleSided &&
       alphaMode == other.alphaMode &&
       alphaCutoff == other.alphaCutoff &&
-      unlit == other.unlit
+      unlit == other.unlit &&
+      specular == other.specular &&
+      heightScale == other.heightScale &&
+      heightTextureId == other.heightTextureId &&
+      aoStrength == other.aoStrength &&
+      aoTextureId == other.aoTextureId &&
+      category == other.category
   }
 
   override fun hashCode(): Int = id.hashCode()
@@ -380,6 +392,14 @@ enum class AnimationInterpolation {
   LINEAR,
   STEP,
   CUBICSPLINE,
+  BEZIER,
+}
+
+enum class EasingType(val label: String) {
+  AUTO("Auto"),
+  EASE_IN("Ease In"),
+  EASE_OUT("Ease Out"),
+  EASE_IN_OUT("In-Out"),
 }
 
 data class AnimationTrack(
@@ -388,6 +408,9 @@ data class AnimationTrack(
   val interpolation: AnimationInterpolation,
   val times: FloatArray,
   val values: FloatArray,
+  val easing: EasingType = EasingType.AUTO,
+  val tangentIn: Float = 0f,
+  val tangentOut: Float = 0f,
 )
 
 data class AnimationClip(

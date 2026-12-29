@@ -85,6 +85,10 @@ fun MaterialEditorTab(
   onImportNormalMap: () -> Unit,
   onRemoveTexture: (isNormalMap: Boolean) -> Unit,
   onOpenTexturePainter: () -> Unit,
+  hasSelectedFaces: Boolean = false,
+  onOpenMaterialLibrary: () -> Unit = {},
+  onAssignMaterialToFaces: (String) -> Unit = {},
+  onUpdateExtendedPbr: (specular: Float?, heightScale: Float?, aoStrength: Float?) -> Unit = { _, _, _ -> },
   modifier: Modifier = Modifier,
 ) {
   val materials = sceneData.materials.values.toList()
@@ -104,20 +108,37 @@ fun MaterialEditorTab(
       horizontalArrangement = Arrangement.SpaceBetween,
     ) {
       Text("Material Library", style = MaterialTheme.typography.titleSmall, color = StudioTextSecondary)
-      Row(
-        modifier = Modifier
-          .minimumInteractiveComponentSize()
-          .clip(RoundedCornerShape(7.dp))
-          .background(StudioOrangeDim)
-          .border(1.dp, StudioOrange.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
-          .clickable(onClick = onCreateMaterial)
-          .padding(horizontal = 8.dp, vertical = 5.dp)
-          .testTag("create_material_button"),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Icon(Icons.Rounded.Add, contentDescription = null, tint = StudioOrange, modifier = Modifier.size(14.dp))
-        Spacer(Modifier.width(3.dp))
-        Text("New", style = MaterialTheme.typography.labelMedium, color = StudioOrange)
+      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(7.dp))
+            .background(StudioSurfaceElevated)
+            .border(1.dp, StudioBorderBright, RoundedCornerShape(7.dp))
+            .clickable(onClick = onOpenMaterialLibrary)
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .testTag("open_material_library_button"),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Rounded.Palette, contentDescription = null, tint = StudioTextPrimary, modifier = Modifier.size(14.dp))
+          Spacer(Modifier.width(3.dp))
+          Text("Library", style = MaterialTheme.typography.labelMedium, color = StudioTextPrimary)
+        }
+        Row(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(7.dp))
+            .background(StudioOrangeDim)
+            .border(1.dp, StudioOrange.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
+            .clickable(onClick = onCreateMaterial)
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .testTag("create_material_button"),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Rounded.Add, contentDescription = null, tint = StudioOrange, modifier = Modifier.size(14.dp))
+          Spacer(Modifier.width(3.dp))
+          Text("New", style = MaterialTheme.typography.labelMedium, color = StudioOrange)
+        }
       }
     }
 
@@ -198,16 +219,27 @@ fun MaterialEditorTab(
           )
           Text("$hex  •  α ${(mat.opacity * 100).roundToInt()}%", style = StudioMonoStyle, color = StudioTextMuted)
           if (selectedObject != null) {
-            Button(
-              onClick = { onAssignMaterial(mat.id) },
-              modifier = Modifier.height(32.dp).testTag("assign_material_button"),
-              shape = RoundedCornerShape(7.dp),
-              colors = ButtonDefaults.buttonColors(containerColor = StudioOrange, contentColor = Color(0xFF14161A)),
-              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-            ) {
-              Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(13.dp))
-              Spacer(Modifier.width(4.dp))
-              Text("Assign", style = MaterialTheme.typography.labelMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              Button(
+                onClick = { onAssignMaterial(mat.id) },
+                modifier = Modifier.height(32.dp).testTag("assign_material_button"),
+                shape = RoundedCornerShape(7.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = StudioOrange, contentColor = Color(0xFF14161A)),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+              ) {
+                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(13.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Assign", style = MaterialTheme.typography.labelMedium)
+              }
+              if (hasSelectedFaces) {
+                OutlinedButton(
+                  onClick = { onAssignMaterialToFaces(mat.id) },
+                  modifier = Modifier.height(32.dp).testTag("assign_material_faces_button"),
+                  contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                  Text("Faces", style = MaterialTheme.typography.labelSmall, color = StudioOrange)
+                }
+              }
             }
           }
         }
@@ -292,6 +324,15 @@ fun MaterialEditorTab(
           CompactSlider("Normal", mat.normalScale, Color(0xFF7B8CFF), range = 0f..2f) {
             onUpdateMaterial(null, null, null, null, it, false)
           }
+        }
+        CompactSlider("Specular", mat.specular, StudioOrange) {
+          onUpdateExtendedPbr(it, null, null)
+        }
+        CompactSlider("Height Scale", mat.heightScale, Color(0xFF4FD1C5)) {
+          onUpdateExtendedPbr(null, it, null)
+        }
+        CompactSlider("AO Strength", mat.aoStrength, Color(0xFF9F7AEA)) {
+          onUpdateExtendedPbr(null, null, it)
         }
       }
     }

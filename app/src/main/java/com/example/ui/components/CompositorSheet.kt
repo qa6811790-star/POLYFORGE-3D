@@ -417,6 +417,28 @@ fun CompositorSheet(
                   )
                 }
               }
+              CompNodeType.CHROMA_KEY -> {
+                CompSlider("Similarity", selectedNode.keySimilarity, 0.05f..0.9f, "") { v -> onUpdateNode(selectedNode.id) { it.copy(keySimilarity = v) } }
+                CompSlider("Smoothness", selectedNode.keySmoothness, 0.01f..0.5f, "") { v -> onUpdateNode(selectedNode.id) { it.copy(keySmoothness = v) } }
+                CompSlider("Spill Cut", selectedNode.keySpill, 0f..1f, "") { v -> onUpdateNode(selectedNode.id) { it.copy(keySpill = v) } }
+              }
+              CompNodeType.ROTO_MASK -> {
+                CompSlider("Mask Radius", selectedNode.maskRadius, 0.08f..0.8f, "") { v -> onUpdateNode(selectedNode.id) { it.copy(maskRadius = v) } }
+                CompSlider("Feather", selectedNode.maskFeather, 0.01f..0.35f, "") { v -> onUpdateNode(selectedNode.id) { it.copy(maskFeather = v) } }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                  Text("Invert Mask", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                  Switch(
+                    checked = selectedNode.maskInvert,
+                    onCheckedChange = { inv -> onUpdateNode(selectedNode.id) { it.copy(maskInvert = inv) } },
+                    colors = SwitchDefaults.colors(checkedThumbColor = StudioBgDeep, checkedTrackColor = StudioCyan),
+                  )
+                }
+              }
+              CompNodeType.LENS_EFFECTS -> {
+                CompSlider("Chroma Shift", selectedNode.lensAberration, 0f..0.03f, "") { v -> onUpdateNode(selectedNode.id) { it.copy(lensAberration = v) } }
+                CompSlider("Lens Flare", selectedNode.lensFlare, 0f..1.4f, "x") { v -> onUpdateNode(selectedNode.id) { it.copy(lensFlare = v) } }
+                CompSlider("Film Grain", selectedNode.lensGrain, 0f..0.2f, "") { v -> onUpdateNode(selectedNode.id) { it.copy(lensGrain = v) } }
+              }
               else -> Text("Connect output socket to an effect node to adjust the image.", style = MaterialTheme.typography.bodySmall, color = StudioTextMuted)
             }
           }

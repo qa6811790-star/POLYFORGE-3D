@@ -80,8 +80,18 @@ import com.example.ui.components.BottomTimelinePanel
 import com.example.ui.components.ImportErrorDialog
 import com.example.ui.components.ImportingOverlay
 import com.example.engine.physics.PhysicsBodySettings
+import com.example.ui.components.AnimationWorkspaceSheet
+import com.example.ui.components.CharacterAnimSheet
+import com.example.ui.components.ClothSimulationSheet
+import com.example.ui.components.FacialAnimationSheet
+import com.example.ui.components.FluidSimulationSheet
+import com.example.ui.components.GeometryNodesSheet
+import com.example.ui.components.HairGroomingSheet
 import com.example.ui.components.LeftToolsBar
+import com.example.ui.components.MaterialLibrarySheet
 import com.example.ui.components.NodeEditorSheet
+import com.example.ui.components.Steps46To50SheetHost
+import com.example.ui.components.ProceduralGeneratorSheet
 import com.example.ui.components.OrientationAxisGizmo
 import com.example.ui.components.RenameTextDialog
 import com.example.ui.components.RenderExportSheet
@@ -524,6 +534,19 @@ fun StudioScreen(
         onOpenAiHub = { aiConnectViewModel.openHub(context) },
         onOpenRender = { viewModel.openRenderExportSheet(context) },
         onOpenImportExport = { viewModel.openImportExportSheet() },
+        onOpenGeoNodes = { viewModel.openGeometryNodes(context) },
+        onOpenProcedural = { viewModel.openProceduralGenerator() },
+        onOpenMaterialLibrary = { viewModel.openMaterialLibrary(context) },
+        onOpenAnimationWorkspace = { viewModel.openAnimationWorkspace() },
+        onOpenFacial = { viewModel.openFacialSheet() },
+        onOpenHair = { viewModel.openHairSheet() },
+        onOpenCharAnim = { viewModel.openCharAnimSheet() },
+        onOpenCloth = { viewModel.openClothSheet() },
+        onOpenFluid = { viewModel.openFluidSheet() },
+        onOpenVfxStudio = { viewModel.openVfxStudioSheet() },
+        onOpenCameraRig = { viewModel.openCameraRigSheet() },
+        onOpenPlugins = { viewModel.openPluginManagerSheet(context) },
+        onOpenCloudCollab = { viewModel.openCloudCollabSheet(context) },
       )
 
       Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -668,6 +691,14 @@ fun StudioScreen(
                             )
                           }
                         }
+                      }
+
+                      // Step 47: Live Cinematic Framing Guides Overlay
+                      if (state.activeFramingGuide != com.example.engine.camera.FramingGuide.NONE) {
+                        FramingGuideOverlay(
+                          guide = state.activeFramingGuide,
+                          modifier = Modifier.fillMaxSize(),
+                        )
                       }
 
                       // Left Floating / Docked Toolbar
@@ -971,6 +1002,15 @@ fun StudioScreen(
       onCancelExport = { viewModel.cancelExport() },
       onSaveExportToStorage = { runWithStorageSave { viewModel.saveExportToStorage(context) } },
       onShareExport = { viewModel.shareExport(context) },
+      qualityProfile = state.renderQualityProfile,
+      denoiseStrength = state.denoiseStrength,
+      renderQueue = state.renderQueue,
+      onSelectQualityProfile = { viewModel.selectRenderQualityProfile(it) },
+      onUpdateDenoiseStrength = { viewModel.updateDenoiseStrength(it) },
+      onAddToQueue = { isVid -> viewModel.addRenderJobToQueue(context, isVid) },
+      onCancelQueueJob = { id -> viewModel.cancelQueueJob(context, id) },
+      onRetryQueueJob = { id -> viewModel.retryQueueJob(context, id) },
+      onClearCompletedJobs = { viewModel.clearCompletedQueueJobs(context) },
     )
   }
 
@@ -990,6 +1030,193 @@ fun StudioScreen(
       onDisconnectInput = { tId, tS -> viewModel.disconnectNodeInput(tId, tS) },
       onSaveGraph = { viewModel.saveNodeGraph(context) },
       onLoadGraph = { viewModel.loadNodeGraph(context) },
+      materials = state.sceneData.materials,
+      activeMaterialId = state.activeMaterialId,
+      hasSelectedFaces = state.selectedFaces.isNotEmpty(),
+      errorBanner = state.nodeEditorError,
+      onSelectMaterial = { viewModel.selectActiveMaterial(it) },
+      onGroupNodes = { ids, name -> viewModel.groupSelectedShaderNodes(ids, name) },
+      onUngroupNodes = { viewModel.ungroupShaderNodes(it) },
+      onAssignToFaces = { state.activeMaterialId?.let { viewModel.assignMaterialToSelectedFaces(it) } },
+    )
+  }
+
+  if (state.showGeometryNodes) {
+    GeometryNodesSheet(
+      graph = state.geoNodeGraph,
+      evalResult = state.geoEvalResult,
+      savedGroups = state.geoSavedGroups,
+      materials = state.sceneData.materials,
+      errorBanner = state.geoNodeError,
+      onDismiss = { viewModel.closeGeometryNodes() },
+      onAddNode = { viewModel.addGeoNode(it) },
+      onMoveNode = { id, dx, dy -> viewModel.moveGeoNode(id, dx, dy) },
+      onDeleteNode = { viewModel.deleteGeoNode(it) },
+      onDuplicateNode = { viewModel.duplicateGeoNode(it) },
+      onUpdateNode = { id, fn -> viewModel.updateGeoNode(id, fn) },
+      onConnectSockets = { fId, fS, tId, tS -> viewModel.connectGeoSockets(fId, fS, tId, tS) },
+      onDisconnectInput = { tId, tS -> viewModel.disconnectGeoInput(tId, tS) },
+      onLoadPresetScatter = { viewModel.loadGeoScatterPreset() },
+      onSaveAsGroup = { viewModel.saveGeoNodeGroup(context, it) },
+      onApplyToScene = { viewModel.applyGeometryNodesToScene() },
+    )
+  }
+
+  if (state.showProceduralGenerator) {
+    ProceduralGeneratorSheet(
+      isGenerating = state.isGeneratingProcedural,
+      onDismiss = { viewModel.closeProceduralGenerator() },
+      onGenerate = { kind, params -> viewModel.generateProceduralObject(kind, params) },
+    )
+  }
+
+  if (state.showMaterialLibrary) {
+    MaterialLibrarySheet(
+      entries = com.example.engine.materials.MaterialLibraryEngine.builtInPresets + state.customMaterialEntries,
+      favoriteIds = state.favoriteMaterialIds,
+      hasSelectedFaces = state.selectedFaces.isNotEmpty(),
+      exportedJsonPreview = state.exportedMaterialLibraryJson,
+      onDismiss = { viewModel.closeMaterialLibrary() },
+      onToggleFavorite = { viewModel.toggleMaterialFavorite(context, it) },
+      onAssignToObject = { viewModel.assignLibraryMaterialToObject(it) },
+      onAssignToFaces = { viewModel.assignLibraryMaterialToFaces(it) },
+      onSaveCurrentAsCustom = { viewModel.saveActiveMaterialToLibrary(context, it) },
+      onDeleteCustom = { viewModel.deleteCustomLibraryMaterial(context, it) },
+      onExportLibrary = { viewModel.exportMaterialLibrary(context) },
+      onImportJson = { viewModel.importMaterialLibraryJson(context, it) },
+    )
+  }
+
+  if (state.showAnimationWorkspace) {
+    AnimationWorkspaceSheet(
+      clips = state.sceneData.animations,
+      activeClip = state.activeClip,
+      objects = state.sceneData.objects,
+      selectedObjectId = state.selectedObjectId,
+      isPlaying = state.isPlaying,
+      currentFrame = state.currentFrame,
+      startFrame = state.startFrame,
+      endFrame = state.endFrame,
+      fps = state.timelineFps,
+      playbackSpeed = state.playbackSpeed,
+      loopEnabled = state.isLooping,
+      hasClipboard = state.hasKeyframeClipboard,
+      onDismiss = { viewModel.closeAnimationWorkspace() },
+      onTogglePlay = { viewModel.togglePlayback() },
+      onScrubFrame = { viewModel.scrubFrame(it) },
+      onSetFrameRange = { s, e -> viewModel.setFrameRange(s, e) },
+      onSetFps = { viewModel.setTimelineFps(it) },
+      onSetSpeed = { viewModel.setPlaybackSpeed(it) },
+      onToggleLoop = { viewModel.toggleLoop() },
+      onSelectClip = { viewModel.setActiveClip(it) },
+      onCreateAction = { viewModel.createAnimationAction(it) },
+      onDuplicateAction = { viewModel.duplicateAnimationAction(it) },
+      onRenameAction = { id, name -> viewModel.renameAnimationAction(id, name) },
+      onDeleteAction = { viewModel.deleteAnimationAction(it) },
+      onInsertKeyframe = { p, i, e -> viewModel.insertTypedKeyframe(p, i, e) },
+      onDeleteKeyframe = { viewModel.deleteKeyframeRef(it) },
+      onMoveKeyframe = { ref, t -> viewModel.moveKeyframeRef(ref, t) },
+      onDuplicateKeyframe = { viewModel.duplicateKeyframeRef(it) },
+      onScaleKeyframes = { viewModel.scaleActiveClipKeyframes(it) },
+      onCopyKeyframe = { viewModel.copyKeyframeRef(it) },
+      onPasteKeyframes = { viewModel.pasteKeyframesAtPlayhead() },
+      onSetTrackInterp = { id, p, i, e -> viewModel.setTrackInterpolation(id, p, i, e) },
+      onSaveClipJson = { viewModel.saveActiveClipToJson(context) },
+    )
+  }
+
+  if (state.showFacialSheet) {
+    FacialAnimationSheet(
+      facialRig = state.facialRig,
+      hasHeadBone = state.sceneData.objects.any { it.type == com.example.engine.scene.ObjectType.BONE && it.name.equals("Head", ignoreCase = true) },
+      currentTimeSec = state.facialTimeSec,
+      statusMessage = state.facialStatusMessage,
+      onDismiss = { viewModel.closeFacialSheet() },
+      onCreateDemoHead = { viewModel.createDemoFacialHead() },
+      onBindSelectedMesh = { viewModel.bindSelectedMeshToFacialRig() },
+      onAttachToHeadBone = { viewModel.attachFacialToHeadBone() },
+      onApplyExpression = { viewModel.applyFacialExpression(it) },
+      onApplyPhoneme = { viewModel.applyFacialPhoneme(it) },
+      onSetWeight = { k, v -> viewModel.setFacialShapeKeyWeight(k, v) },
+      onGenerateLipSync = { viewModel.generateFacialLipSync(it) },
+      onInsertKeyframe = { viewModel.insertFacialKeyframe() },
+      onScrubFacialTime = { viewModel.scrubFacialTime(it) },
+      onVerifyDeformation = { viewModel.verifyFacialDeformation() },
+      onSaveJson = { viewModel.saveFacialRigJson(context) },
+      onLoadJson = { viewModel.loadFacialRigJson(context) },
+    )
+  }
+
+  if (state.showHairSheet) {
+    HairGroomingSheet(
+      hairSystem = state.hairSystem,
+      settings = state.hairSettings,
+      statusMessage = state.hairStatusMessage,
+      onDismiss = { viewModel.closeHairSheet() },
+      onUpdateSettings = { viewModel.updateHairSettings(it) },
+      onGenerateHair = { viewModel.generateHairOnSelectedMesh() },
+      onApplyBrush = { t, d, s -> viewModel.applyHairBrush(t, d, s) },
+      onStepPhysics = { viewModel.stepHairWindPhysics() },
+      onSaveJson = { viewModel.saveHairJson(context) },
+      onLoadJson = { viewModel.loadHairJson(context) },
+    )
+  }
+
+  if (state.showCharAnimSheet) {
+    CharacterAnimSheet(
+      hasRig = state.sceneData.skins.isNotEmpty(),
+      clips = state.sceneData.animations,
+      activeClip = state.activeClip,
+      isPlaying = state.isPlaying,
+      hasPoseClipboard = state.hasPoseClipboard,
+      motionPathPoints = state.charAnimMotionPath,
+      statusMessage = state.charAnimStatusMessage,
+      onDismiss = { viewModel.closeCharAnimSheet() },
+      onCreateRig = { viewModel.createHumanArmature() },
+      onGenerateLocomotion = { act, root, spd -> viewModel.generateCharacterLocomotion(act, root, spd) },
+      onTogglePlay = { viewModel.togglePlayback() },
+      onSelectClip = { viewModel.setActiveClip(it) },
+      onBakeBlend = { a, b, w -> viewModel.bakeBlendedCharacterClip(a, b, w) },
+      onRetargetActiveClip = { viewModel.retargetActiveClipToRig() },
+      onCopyPose = { viewModel.copyCharacterPose() },
+      onPastePose = { viewModel.pasteCharacterPose(it) },
+      onStripRootMotion = { viewModel.stripActiveClipRootMotion() },
+      onSaveClipJson = { viewModel.saveActiveClipToJson(context) },
+    )
+  }
+
+  if (state.showClothSheet) {
+    ClothSimulationSheet(
+      settings = state.clothSettings,
+      cache = state.clothCache,
+      isBaking = state.clothBaking,
+      bakeProgress = state.clothBakeProgress,
+      scrubFrame = state.clothScrubFrame,
+      statusMessage = state.clothStatusMessage,
+      onDismiss = { viewModel.closeClothSheet() },
+      onUpdateSettings = { viewModel.updateClothSettings(it) },
+      onCreateGarment = { viewModel.createClothGarment() },
+      onBake = { viewModel.bakeCloth(it) },
+      onCancelBake = { viewModel.cancelClothBake() },
+      onScrubCache = { viewModel.scrubClothCache(it) },
+      onExportObj = { viewModel.exportClothObj(context) },
+    )
+  }
+
+  if (state.showFluidSheet) {
+    FluidSimulationSheet(
+      settings = state.fluidSettings,
+      cache = state.fluidCache,
+      isBaking = state.fluidBaking,
+      bakeProgress = state.fluidBakeProgress,
+      scrubFrame = state.fluidScrubFrame,
+      statusMessage = state.fluidStatusMessage,
+      onDismiss = { viewModel.closeFluidSheet() },
+      onUpdateSettings = { viewModel.updateFluidSettings(it) },
+      onBake = { viewModel.bakeFluid(it) },
+      onCancelBake = { viewModel.cancelFluidBake() },
+      onScrubCache = { viewModel.scrubFluidCache(it) },
+      onExportObj = { viewModel.exportFluidObj(context) },
     )
   }
 
@@ -1204,6 +1431,8 @@ fun StudioScreen(
     )
   }
 
+  Steps46To50SheetHost(state = state, viewModel = viewModel, context = context)
+
   if (state.showCommandSearchDialog) {
     val commands = remember(state.activeWorkspace, state.selectedObjectId, state.settings.viewportProjection) {
       buildList {
@@ -1275,6 +1504,63 @@ fun StudioScreen(
 
   state.errorDialogMessage?.let { msg ->
     ImportErrorDialog(message = msg, onDismiss = { viewModel.dismissError() })
+  }
+}
+
+@Composable
+private fun FramingGuideOverlay(
+  guide: com.example.engine.camera.FramingGuide,
+  modifier: Modifier = Modifier,
+) {
+  Canvas(modifier = modifier) {
+    val w = size.width
+    val h = size.height
+    val lineColor = Color.White.copy(alpha = 0.55f)
+    when (guide) {
+      com.example.engine.camera.FramingGuide.NONE -> Unit
+      com.example.engine.camera.FramingGuide.RULE_OF_THIRDS -> {
+        for (i in 1..2) {
+          val x = w * (i / 3f)
+          val y = h * (i / 3f)
+          drawLine(lineColor, Offset(x, 0f), Offset(x, h), strokeWidth = 1.5f)
+          drawLine(lineColor, Offset(0f, y), Offset(w, y), strokeWidth = 1.5f)
+        }
+      }
+      com.example.engine.camera.FramingGuide.GOLDEN_RATIO -> {
+        val g1 = 0.382f
+        val g2 = 0.618f
+        listOf(g1, g2).forEach { f ->
+          drawLine(lineColor, Offset(w * f, 0f), Offset(w * f, h), strokeWidth = 1.5f)
+          drawLine(lineColor, Offset(0f, h * f), Offset(w, h * f), strokeWidth = 1.5f)
+        }
+      }
+      com.example.engine.camera.FramingGuide.SAFE_ZONES -> {
+        val actionInsetX = w * 0.05f
+        val actionInsetY = h * 0.05f
+        val titleInsetX = w * 0.10f
+        val titleInsetY = h * 0.10f
+        drawRect(lineColor, Offset(actionInsetX, actionInsetY), Size(w - actionInsetX * 2f, h - actionInsetY * 2f), style = Stroke(width = 1.5f))
+        drawRect(Color(0xFFFFB74D).copy(alpha = 0.6f), Offset(titleInsetX, titleInsetY), Size(w - titleInsetX * 2f, h - titleInsetY * 2f), style = Stroke(width = 1.5f))
+      }
+      com.example.engine.camera.FramingGuide.CENTER_CROSS -> {
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val arm = minOf(w, h) * 0.06f
+        drawLine(lineColor, Offset(cx - arm, cy), Offset(cx + arm, cy), strokeWidth = 2f)
+        drawLine(lineColor, Offset(cx, cy - arm), Offset(cx, cy + arm), strokeWidth = 2f)
+      }
+      com.example.engine.camera.FramingGuide.LETTERBOX_239 -> {
+        val targetH = w / 2.39f
+        if (targetH < h) {
+          val barH = (h - targetH) * 0.5f
+          val barColor = Color.Black.copy(alpha = 0.85f)
+          drawRect(barColor, Offset.Zero, Size(w, barH))
+          drawRect(barColor, Offset(0f, h - barH), Size(w, barH))
+          drawLine(lineColor, Offset(0f, barH), Offset(w, barH), strokeWidth = 1.5f)
+          drawLine(lineColor, Offset(0f, h - barH), Offset(w, h - barH), strokeWidth = 1.5f)
+        }
+      }
+    }
   }
 }
 
@@ -1393,6 +1679,24 @@ private fun InspectorHost(
     onToggleCollectionVisibility = { viewModel.toggleCollectionVisibility(it) },
     onToggleCollectionLock = { viewModel.toggleCollectionLock(it) },
     importEnabled = !state.isImporting,
+    hasSelectedFaces = state.selectedFaces.isNotEmpty(),
+    onOpenMaterialLibrary = { viewModel.openMaterialLibrary(context) },
+    onAssignMaterialToFaces = { viewModel.assignMaterialToSelectedFaces(it) },
+    onUpdateExtendedPbr = { s, h, ao -> viewModel.updateExtendedPbr(s, h, ao) },
+    savedRigPoses = state.savedRigPoses,
+    lastRigDeformationMessage = state.lastRigDeformationMessage,
+    onAddRigChildBone = { viewModel.addRigChildBone() },
+    onDeleteSelectedRigBone = { viewModel.deleteSelectedRigBone() },
+    onMirrorSelectedRigBonePose = { viewModel.mirrorSelectedRigBonePose() },
+    onAddRigLimitConstraint = { viewModel.addRigLimitConstraint() },
+    onApplyRigConstraints = { viewModel.applyRigConstraints() },
+    onClearRigVertexGroup = { viewModel.clearRigVertexGroup(it) },
+    onNormalizeRigWeights = { viewModel.normalizeRigWeights() },
+    onMirrorRigVertexWeights = { viewModel.mirrorRigVertexWeights(it) },
+    onSaveRigPose = { viewModel.saveRigPose(it) },
+    onLoadRigPose = { viewModel.loadRigPose(it) },
+    onDeleteRigPose = { viewModel.deleteRigPose(it) },
+    onRunRigDeformationTest = { viewModel.runRigDeformationCheck() },
     modifier = modifier,
   )
 }

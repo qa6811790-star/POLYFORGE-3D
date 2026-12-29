@@ -13,6 +13,11 @@ enum class VfxPreset(val label: String) {
   WATER("Water"),
   FLUID_SWIRL("Fluid"),
   EXPLOSION("Explosion"),
+  SPARKS("Sparks"),
+  MAGIC("Magic"),
+  ENERGY("Energy"),
+  LIGHTNING("Lightning"),
+  ELECTRIC("Electric"),
 }
 
 data class VfxSettings(
@@ -168,6 +173,54 @@ class VfxSystem {
           p.vx += wx * 0.2f * dt
           p.vz += wz * 0.2f * dt
         }
+
+        VfxPreset.SPARKS -> {
+          p.vy -= 9.1f * dt
+          p.vx += wx * 0.4f * dt
+          p.vz += wz * 0.4f * dt
+          if (p.y + p.vy * dt * spd < 0.02f && p.vy < 0f) {
+            p.y = 0.02f
+            p.vy = -p.vy * 0.52f
+            p.vx *= 0.84f
+            p.vz *= 0.84f
+          }
+        }
+
+        VfxPreset.MAGIC -> {
+          val rx = p.x - settings.origin.x
+          val rz = p.z - settings.origin.z
+          val dist = sqrt(rx * rx + rz * rz).coerceAtLeast(0.05f)
+          val tx = -rz / dist
+          val tz = rx / dist
+          p.vx += (tx * 2.1f - rx * 0.9f - p.vx * 1.4f) * dt
+          p.vz += (tz * 2.1f - rz * 0.9f - p.vz * 1.4f) * dt
+          p.vy += (0.85f + sin(simTime * 4.5f + p.seed * 6.28f) * 0.8f - p.vy * 0.9f) * dt
+        }
+
+        VfxPreset.ENERGY -> {
+          val dx = p.x - settings.origin.x
+          val dy = p.y - (settings.origin.y + 0.8f)
+          val dz = p.z - settings.origin.z
+          val d = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(0.06f)
+          val shellTarget = 0.85f + sin(simTime * 5f + p.seed * 6.28f) * 0.18f
+          val radialF = (shellTarget - d) * 6.5f
+          p.vx += ((dx / d) * radialF - dz * 3.0f - p.vx * 2.2f) * dt
+          p.vy += ((dy / d) * radialF + sin(simTime * 6f + p.seed * 9f) * 1.2f - p.vy * 2.2f) * dt
+          p.vz += ((dz / d) * radialF + dx * 3.0f - p.vz * 2.2f) * dt
+        }
+
+        VfxPreset.LIGHTNING, VfxPreset.ELECTRIC -> {
+          val jitter = if (settings.preset == VfxPreset.LIGHTNING) 14f else 9f
+          val snap = ((simTime * 30f + p.seed * 100f).toInt() % 3 == 0)
+          if (snap) {
+            p.vx += (rng.nextFloat() - 0.5f) * jitter * dt * 6f
+            p.vz += (rng.nextFloat() - 0.5f) * jitter * dt * 6f
+          }
+          p.vx *= (1f - 3.0f * dt).coerceIn(0f, 1f)
+          p.vz *= (1f - 3.0f * dt).coerceIn(0f, 1f)
+          val targetY = if (settings.preset == VfxPreset.LIGHTNING) settings.origin.y else settings.origin.y + 0.8f
+          p.vy += ((targetY - p.y) * 2.5f - p.vy * 1.8f) * dt
+        }
       }
 
       p.x += p.vx * dt * spd
@@ -250,6 +303,64 @@ class VfxSystem {
         p.vz = sin(angle) * cos(elev) * burst
         p.life = 0.9f + rng.nextFloat() * 1.2f
       }
+
+      VfxPreset.SPARKS -> {
+        val burst = 1.8f + rng.nextFloat() * 4.2f
+        val elev = 0.3f + rng.nextFloat() * 0.9f
+        p.x = ox + (rng.nextFloat() - 0.5f) * 0.1f
+        p.y = oy + 0.15f
+        p.z = oz + (rng.nextFloat() - 0.5f) * 0.1f
+        p.vx = cos(angle) * cos(elev) * burst
+        p.vy = sin(elev) * burst + 1.5f
+        p.vz = sin(angle) * cos(elev) * burst
+        p.life = 0.65f + rng.nextFloat() * 0.95f
+      }
+
+      VfxPreset.MAGIC -> {
+        val r = 0.2f + rng.nextFloat() * 0.85f
+        p.x = ox + cos(angle) * r
+        p.y = oy + 0.1f + (if (prewarm) rng.nextFloat() * 1.6f else 0f)
+        p.z = oz + sin(angle) * r
+        p.vx = -sin(angle) * 1.1f
+        p.vy = 0.7f + rng.nextFloat() * 0.6f
+        p.vz = cos(angle) * 1.1f
+        p.life = 1.8f + rng.nextFloat() * 1.6f
+      }
+
+      VfxPreset.ENERGY -> {
+        val phi = (rng.nextFloat() - 0.5f) * PI.toFloat()
+        val r = 0.65f + rng.nextFloat() * 0.35f
+        p.x = ox + cos(angle) * cos(phi) * r
+        p.y = oy + 0.8f + sin(phi) * r
+        p.z = oz + sin(angle) * cos(phi) * r
+        p.vx = (rng.nextFloat() - 0.5f) * 1.2f
+        p.vy = (rng.nextFloat() - 0.5f) * 1.2f
+        p.vz = (rng.nextFloat() - 0.5f) * 1.2f
+        p.life = 0.9f + rng.nextFloat() * 1.1f
+      }
+
+      VfxPreset.LIGHTNING -> {
+        val t = rng.nextFloat()
+        p.x = ox + (rng.nextFloat() - 0.5f) * 0.32f
+        p.y = oy + 2.8f * (1f - t)
+        p.z = oz + (rng.nextFloat() - 0.5f) * 0.32f
+        p.vx = (rng.nextFloat() - 0.5f) * 1.5f
+        p.vy = -1.2f
+        p.vz = (rng.nextFloat() - 0.5f) * 1.5f
+        p.life = 0.18f + rng.nextFloat() * 0.25f
+      }
+
+      VfxPreset.ELECTRIC -> {
+        val r = 0.15f + rng.nextFloat() * 0.65f
+        val phi = (rng.nextFloat() - 0.5f) * PI.toFloat()
+        p.x = ox + cos(angle) * cos(phi) * r
+        p.y = oy + 0.8f + sin(phi) * r
+        p.z = oz + sin(angle) * cos(phi) * r
+        p.vx = (rng.nextFloat() - 0.5f) * 2.5f
+        p.vy = (rng.nextFloat() - 0.5f) * 2.5f
+        p.vz = (rng.nextFloat() - 0.5f) * 2.5f
+        p.life = 0.22f + rng.nextFloat() * 0.32f
+      }
     }
     p.age = if (prewarm) rng.nextFloat() * p.life * 0.85f else 0f
   }
@@ -314,15 +425,64 @@ class VfxSystem {
           colBuf[b4 + 3] = ((1f - t * t) * 0.92f * fireInt).coerceIn(0f, 1f)
           sizeBuf[i] = (22f + t * 56f) * szScale
         }
+
+        VfxPreset.SPARKS -> {
+          colBuf[b4] = 1.0f
+          colBuf[b4 + 1] = (0.96f - t * 0.55f).coerceIn(0.25f, 1f)
+          colBuf[b4 + 2] = (0.68f - t * 0.7f).coerceIn(0.05f, 1f)
+          colBuf[b4 + 3] = ((1f - t) * 0.98f * fireInt).coerceIn(0f, 1f)
+          sizeBuf[i] = (14f - t * 7f).coerceAtLeast(5f) * szScale
+        }
+
+        VfxPreset.MAGIC -> {
+          val wave = 0.5f + 0.5f * sin(t * 6.28f + p.seed * 6.28f)
+          colBuf[b4] = 0.42f + wave * 0.42f
+          colBuf[b4 + 1] = 0.25f + (1f - wave) * 0.65f
+          colBuf[b4 + 2] = 1.0f
+          colBuf[b4 + 3] = (sin(t * PI).toFloat() * 0.9f).coerceIn(0f, 1f)
+          sizeBuf[i] = (20f + wave * 14f) * szScale
+        }
+
+        VfxPreset.ENERGY -> {
+          val pulse = 0.5f + 0.5f * sin(simTime * 10f + p.seed * 12f)
+          colBuf[b4] = 0.14f + pulse * 0.35f
+          colBuf[b4 + 1] = 0.85f + pulse * 0.15f
+          colBuf[b4 + 2] = 1.0f
+          colBuf[b4 + 3] = (sin(t * PI).toFloat() * 0.86f * fireInt).coerceIn(0f, 1f)
+          sizeBuf[i] = (18f + pulse * 18f) * szScale
+        }
+
+        VfxPreset.LIGHTNING -> {
+          val bright = 0.75f + 0.25f * sin(simTime * 40f + p.seed * 20f)
+          colBuf[b4] = (0.78f * bright).coerceIn(0f, 1f)
+          colBuf[b4 + 1] = (0.90f * bright).coerceIn(0f, 1f)
+          colBuf[b4 + 2] = 1.0f
+          colBuf[b4 + 3] = ((1f - t) * 0.96f).coerceIn(0f, 1f)
+          sizeBuf[i] = (16f + (1f - t) * 14f) * szScale
+        }
+
+        VfxPreset.ELECTRIC -> {
+          val flash = if ((p.seed * 10f + simTime * 18f).toInt() % 2 == 0) 1f else 0.45f
+          colBuf[b4] = 0.35f + 0.55f * flash
+          colBuf[b4 + 1] = 0.85f * flash + 0.15f
+          colBuf[b4 + 2] = 1.0f
+          colBuf[b4 + 3] = ((1f - t * 0.8f) * 0.95f * flash).coerceIn(0f, 1f)
+          sizeBuf[i] = (12f + flash * 14f) * szScale
+        }
       }
     }
 
+    val isAdditive = when (settings.preset) {
+      VfxPreset.FIRE, VfxPreset.EXPLOSION, VfxPreset.SPARKS,
+      VfxPreset.MAGIC, VfxPreset.ENERGY, VfxPreset.LIGHTNING, VfxPreset.ELECTRIC -> true
+      VfxPreset.SMOKE, VfxPreset.WATER, VfxPreset.FLUID_SWIRL -> false
+    }
     latestBuffer = VfxRenderBuffer(
       positions = posBuf,
       colors = colBuf,
       sizes = sizeBuf,
       count = count,
-      additiveBlend = settings.preset == VfxPreset.FIRE || settings.preset == VfxPreset.EXPLOSION,
+      additiveBlend = isAdditive,
     )
   }
 }

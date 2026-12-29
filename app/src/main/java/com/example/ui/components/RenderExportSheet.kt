@@ -76,8 +76,12 @@ import com.example.engine.render.ExportFormat
 import com.example.engine.render.ExportProgress
 import com.example.engine.render.ExportResult
 import com.example.engine.render.RenderConfig
+import com.example.engine.render.RenderJobStatus
 import com.example.engine.render.RenderMode
 import com.example.engine.render.RenderProgress
+import com.example.engine.render.RenderQualityProfile
+import com.example.engine.render.RenderQueueEngine
+import com.example.engine.render.RenderQueueJob
 import com.example.engine.render.RenderResolution
 import com.example.engine.render.VideoExportConfig
 import com.example.ui.theme.StudioBorder
@@ -121,8 +125,17 @@ fun RenderExportSheet(
   onCancelExport: () -> Unit,
   onSaveExportToStorage: () -> Unit,
   onShareExport: () -> Unit,
+  qualityProfile: RenderQualityProfile = RenderQualityProfile.MEDIUM,
+  denoiseStrength: Float = 0.35f,
+  renderQueue: List<RenderQueueJob> = emptyList(),
+  onSelectQualityProfile: (RenderQualityProfile) -> Unit = {},
+  onUpdateDenoiseStrength: (Float) -> Unit = {},
+  onAddToQueue: (Boolean) -> Unit = {},
+  onCancelQueueJob: (String) -> Unit = {},
+  onRetryQueueJob: (String) -> Unit = {},
+  onClearCompletedJobs: () -> Unit = {},
 ) {
-  var activeTab by remember { mutableStateOf(0) } // 0=Still Render, 1=Video Export
+  var activeTab by remember { mutableStateOf(0) } // 0=Still Render, 1=Video Export, 2=Queue
 
   ModalBottomSheet(
     onDismissRequest = { if (!isRendering && !isExporting) onDismiss() },
@@ -150,31 +163,35 @@ fun RenderExportSheet(
       }
 
       // Tabs
-      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SheetTabBtn(Icons.Rounded.PhotoCamera, "Still Render", activeTab == 0, "tab_render_still", { activeTab = 0 }, Modifier.weight(1f))
-        SheetTabBtn(Icons.Rounded.MovieCreation, "Video Export", activeTab == 1, "tab_video_export", { activeTab = 1 }, Modifier.weight(1f))
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SheetTabBtn(Icons.Rounded.PhotoCamera, "Still", activeTab == 0, "tab_render_still", { activeTab = 0 }, Modifier.weight(1f))
+        SheetTabBtn(Icons.Rounded.MovieCreation, "Video", activeTab == 1, "tab_video_export", { activeTab = 1 }, Modifier.weight(1f))
+        SheetTabBtn(Icons.Rounded.CloudQueue, "Queue (${renderQueue.size})", activeTab == 2, "tab_render_queue", { activeTab = 2 }, Modifier.weight(1f))
       }
 
-      // Device Capability Banner
+      // Honest Device Capability & Backend Banner
       Surface(
         shape = RoundedCornerShape(9.dp),
         color = StudioSurface,
         border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
       ) {
-        Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(
+              "RAM: ${capabilities.availableRamMb}/${capabilities.totalRamMb} MB • GPU: ${capabilities.maxTextureSize}px",
+              style = StudioMonoStyle,
+              color = StudioTextSecondary,
+            )
+            Text(
+              if (capabilities.supportsAvc4k) "H.264 4K" else if (capabilities.supportsAvc1080p) "H.264 1080p" else "H.264 720p",
+              style = StudioMonoStyle,
+              color = StudioOrange,
+            )
+          }
           Text(
-            "RAM: ${capabilities.availableRamMb}/${capabilities.totalRamMb} MB • GPU: ${capabilities.maxTextureSize}px",
-            style = StudioMonoStyle,
-            color = StudioTextSecondary,
-          )
-          Text(
-            if (capabilities.supportsAvc4k) "H.264 4K" else if (capabilities.supportsAvc1080p) "H.264 1080p" else "H.264 720p",
-            style = StudioMonoStyle,
-            color = StudioOrange,
+            RenderQueueEngine.backendCapabilitySummary(capabilities),
+            style = MaterialTheme.typography.labelSmall,
+            color = StudioTextMuted,
           )
         }
       }
@@ -190,17 +207,22 @@ fun RenderExportSheet(
           StillRenderContent(
             capabilities = capabilities,
             config = renderConfig,
+            qualityProfile = qualityProfile,
+            denoiseStrength = denoiseStrength,
             isRendering = isRendering,
             progress = renderProgress,
             renderedBitmap = renderedBitmap,
             error = exportError,
             onUpdateConfig = onUpdateRenderConfig,
+            onSelectQualityProfile = onSelectQualityProfile,
+            onUpdateDenoiseStrength = onUpdateDenoiseStrength,
             onStartRender = onStartRender,
+            onAddToQueue = { onAddToQueue(false) },
             onCancelRender = onCancelRender,
             onSaveStill = onSaveRenderedStill,
             onShareStill = onShareRenderedStill,
           )
-        } else {
+        } else if (activeTab == 1) {
           VideoExportContent(
             capabilities = capabilities,
             config = exportConfig,
@@ -217,6 +239,15 @@ fun RenderExportSheet(
             onSaveExport = onSaveExportToStorage,
             onShareExport = onShareExport,
           )
+        } else {
+          RenderQueueTabContent(
+            queue = renderQueue,
+            onAddStillJob = { onAddToQueue(false) },
+            onAddVideoJob = { onAddToQueue(true) },
+            onCancelJob = onCancelQueueJob,
+            onRetryJob = onRetryQueueJob,
+            onClearCompleted = onClearCompletedJobs,
+          )
         }
       }
     }
@@ -227,12 +258,17 @@ fun RenderExportSheet(
 private fun StillRenderContent(
   capabilities: DeviceRenderCapabilities,
   config: RenderConfig,
+  qualityProfile: RenderQualityProfile,
+  denoiseStrength: Float,
   isRendering: Boolean,
   progress: RenderProgress?,
   renderedBitmap: Bitmap?,
   error: String?,
   onUpdateConfig: (RenderConfig) -> Unit,
+  onSelectQualityProfile: (RenderQualityProfile) -> Unit,
+  onUpdateDenoiseStrength: (Float) -> Unit,
   onStartRender: () -> Unit,
+  onAddToQueue: () -> Unit,
   onCancelRender: () -> Unit,
   onSaveStill: () -> Unit,
   onShareStill: () -> Unit,
@@ -305,7 +341,14 @@ private fun StillRenderContent(
       ) {
         Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
-        Text("Render Frame")
+        Text("Render")
+      }
+      OutlinedButton(
+        onClick = onAddToQueue,
+        modifier = Modifier.height(48.dp).testTag("add_render_queue_button"),
+        shape = RoundedCornerShape(10.dp),
+      ) {
+        Text("+ Queue", color = StudioOrange)
       }
     }
   }
@@ -326,6 +369,24 @@ private fun StillRenderContent(
   }
 
   // Quality & Mode Controls
+  SectionCard("Quality Profile & Denoiser") {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+      RenderQualityProfile.entries.forEach { prof ->
+        SelectPill(prof.label, qualityProfile == prof, { onSelectQualityProfile(prof) }, Modifier.weight(1f))
+      }
+    }
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+      Text("Bilateral Edge-Preserving Denoise", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+      Text("${(denoiseStrength * 100).toInt()}%", style = StudioMonoStyle, color = StudioOrange)
+    }
+    Slider(
+      value = denoiseStrength,
+      onValueChange = onUpdateDenoiseStrength,
+      valueRange = 0f..1f,
+      colors = SliderDefaults.colors(thumbColor = StudioOrange, activeTrackColor = StudioOrange, inactiveTrackColor = StudioSurfaceElevated),
+    )
+  }
+
   SectionCard("Render Settings") {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
       RenderMode.entries.forEach { m ->
@@ -690,5 +751,74 @@ private fun WarningBanner(message: String) {
   ) {
     Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = StudioGold, modifier = Modifier.size(16.dp))
     Text(message, style = MaterialTheme.typography.bodySmall, color = StudioGold)
+  }
+}
+
+@Composable
+private fun RenderQueueTabContent(
+  queue: List<RenderQueueJob>,
+  onAddStillJob: () -> Unit,
+  onAddVideoJob: () -> Unit,
+  onCancelJob: (String) -> Unit,
+  onRetryJob: (String) -> Unit,
+  onClearCompleted: () -> Unit,
+) {
+  Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Button(
+      onClick = onAddStillJob,
+      modifier = Modifier.weight(1f).height(48.dp).testTag("queue_add_still_button"),
+      colors = ButtonDefaults.buttonColors(containerColor = StudioOrange, contentColor = Color(0xFF14161A)),
+    ) { Text("+ Still Job") }
+    OutlinedButton(
+      onClick = onAddVideoJob,
+      modifier = Modifier.weight(1f).height(48.dp).testTag("queue_add_video_button"),
+    ) { Text("+ Video Job", color = StudioOrange) }
+  }
+
+  if (queue.isEmpty()) {
+    SectionCard("Persisted Render Queue") {
+      Text(
+        "No render jobs queued yet. Jobs persist across app restarts so interrupted renders can be recovered safely.",
+        style = MaterialTheme.typography.bodySmall,
+        color = StudioTextMuted,
+      )
+    }
+  } else {
+    queue.forEach { job ->
+      SectionCard("${job.name} • ${job.status.label}") {
+        Text(
+          "${if (job.isVideo) "Video" else "Still"} • ${job.profile.label} • ${job.resolution.shortLabel} • ${job.samples}× AA",
+          style = StudioMonoStyle,
+          color = StudioTextSecondary,
+        )
+        if (job.status == RenderJobStatus.RENDERING || job.progress > 0f) {
+          LinearProgressIndicator(
+            progress = { job.progress.coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+            color = StudioOrange,
+            trackColor = StudioSurfaceElevated,
+          )
+        }
+        job.errorMessage?.let { WarningBanner(it) }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (job.status == RenderJobStatus.QUEUED || job.status == RenderJobStatus.RENDERING) {
+            OutlinedButton(onClick = { onCancelJob(job.id) }, modifier = Modifier.weight(1f).height(48.dp)) {
+              Text("Cancel", color = StudioDanger)
+            }
+          }
+          if (job.status == RenderJobStatus.INTERRUPTED || job.status == RenderJobStatus.FAILED || job.status == RenderJobStatus.CANCELLED) {
+            Button(
+              onClick = { onRetryJob(job.id) },
+              modifier = Modifier.weight(1f).height(48.dp),
+              colors = ButtonDefaults.buttonColors(containerColor = StudioOrange, contentColor = Color(0xFF14161A)),
+            ) { Text("Retry / Recover") }
+          }
+        }
+      }
+    }
+    OutlinedButton(
+      onClick = onClearCompleted,
+      modifier = Modifier.fillMaxWidth().height(48.dp).testTag("queue_clear_completed_button"),
+    ) { Text("Clear Completed Jobs", color = StudioTextSecondary) }
   }
 }

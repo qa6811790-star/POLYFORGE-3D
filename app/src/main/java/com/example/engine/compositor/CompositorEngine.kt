@@ -19,6 +19,9 @@ enum class CompNodeType(val label: String, val inputs: List<String>, val outputs
   SHARPEN("Sharpen", listOf("Image"), listOf("Image")),
   VIGNETTE("Vignette", listOf("Image"), listOf("Image")),
   ALPHA_CONTROL("Alpha Control", listOf("Image"), listOf("Image")),
+  CHROMA_KEY("Chroma Key", listOf("Image"), listOf("Image")),
+  ROTO_MASK("Roto Mask", listOf("Image"), listOf("Image")),
+  LENS_EFFECTS("Lens FX", listOf("Image"), listOf("Image")),
   COMPOSITE_OUTPUT("Composite Out", listOf("Image"), emptyList()),
 }
 
@@ -45,6 +48,16 @@ data class CompNode(
   val alphaScale: Float = 1f,
   val invertAlpha: Boolean = false,
   val backdropColorHex: Int = 0xFF0E1116.toInt(),
+  // Step 46: Chroma Key, Roto Mask & Lens FX
+  val keySimilarity: Float = 0.34f,
+  val keySmoothness: Float = 0.12f,
+  val keySpill: Float = 0.65f,
+  val maskRadius: Float = 0.34f,
+  val maskFeather: Float = 0.08f,
+  val maskInvert: Boolean = false,
+  val lensAberration: Float = 0.008f,
+  val lensFlare: Float = 0.25f,
+  val lensGrain: Float = 0.04f,
 )
 
 data class CompConnection(
@@ -109,6 +122,40 @@ object CompositorEngine {
         CompNodeType.SHARPEN -> applySharpen(inputBuf, node.intensity.coerceIn(0f, 2f))
         CompNodeType.VIGNETTE -> applyVignette(inputBuf, node.vignetteStrength, node.vignetteSoftness)
         CompNodeType.ALPHA_CONTROL -> applyAlphaControl(inputBuf, node.alphaScale, node.invertAlpha, node.backdropColorHex)
+        CompNodeType.CHROMA_KEY -> com.example.engine.vfx.VfxStudioEngine.applyChromaKey(
+          inputBuf,
+          com.example.engine.vfx.ChromaKeySettings(
+            similarity = node.keySimilarity,
+            smoothness = node.keySmoothness,
+            spillReduction = node.keySpill,
+            backdropHex = node.backdropColorHex,
+          ),
+        )
+        CompNodeType.ROTO_MASK -> com.example.engine.vfx.VfxStudioEngine.applyRotoMask(
+          inputBuf,
+          com.example.engine.vfx.RotoMask(
+            invert = node.maskInvert,
+            feather = node.maskFeather,
+            keyframes = listOf(
+              com.example.engine.vfx.MaskKeyframe(
+                frame = 0,
+                points = emptyList(),
+                centerX = 0.5f,
+                centerY = 0.5f,
+                radiusX = node.maskRadius,
+                radiusY = node.maskRadius,
+              ),
+            ),
+          ),
+        )
+        CompNodeType.LENS_EFFECTS -> com.example.engine.vfx.VfxStudioEngine.applyLensEffects(
+          inputBuf,
+          com.example.engine.vfx.LensEffectsSettings(
+            chromaticAberration = node.lensAberration,
+            flareIntensity = node.lensFlare,
+            filmGrain = node.lensGrain,
+          ),
+        )
       }
       visiting.remove(id)
       cache[id] = res
@@ -326,6 +373,9 @@ object CompositorEngine {
           put("threshold", n.threshold.toDouble()); put("intensity", n.intensity.toDouble()); put("radius", n.radius)
           put("vignetteStrength", n.vignetteStrength.toDouble()); put("vignetteSoftness", n.vignetteSoftness.toDouble())
           put("alphaScale", n.alphaScale.toDouble()); put("invertAlpha", n.invertAlpha); put("backdropColorHex", n.backdropColorHex)
+          put("keySimilarity", n.keySimilarity.toDouble()); put("keySmoothness", n.keySmoothness.toDouble()); put("keySpill", n.keySpill.toDouble())
+          put("maskRadius", n.maskRadius.toDouble()); put("maskFeather", n.maskFeather.toDouble()); put("maskInvert", n.maskInvert)
+          put("lensAberration", n.lensAberration.toDouble()); put("lensFlare", n.lensFlare.toDouble()); put("lensGrain", n.lensGrain.toDouble())
         }
       )
     }
@@ -362,6 +412,15 @@ object CompositorEngine {
         alphaScale = o.optDouble("alphaScale", 1.0).toFloat(),
         invertAlpha = o.optBoolean("invertAlpha", false),
         backdropColorHex = o.optInt("backdropColorHex", 0xFF0E1116.toInt()),
+        keySimilarity = o.optDouble("keySimilarity", 0.34).toFloat(),
+        keySmoothness = o.optDouble("keySmoothness", 0.12).toFloat(),
+        keySpill = o.optDouble("keySpill", 0.65).toFloat(),
+        maskRadius = o.optDouble("maskRadius", 0.34).toFloat(),
+        maskFeather = o.optDouble("maskFeather", 0.08).toFloat(),
+        maskInvert = o.optBoolean("maskInvert", false),
+        lensAberration = o.optDouble("lensAberration", 0.008).toFloat(),
+        lensFlare = o.optDouble("lensFlare", 0.25).toFloat(),
+        lensGrain = o.optDouble("lensGrain", 0.04).toFloat(),
       )
     }
     val ca = root.getJSONArray("connections")

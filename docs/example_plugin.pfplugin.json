@@ -1,0 +1,20 @@
+{
+  "id": "com.polyforge.example_gold_arch",
+  "name": "Gold Arch Example",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "author": "POLYFORGE SDK",
+  "description": "Example declarative plugin creating a gold material, archway pillars, and a warm key light.",
+  "category": "MODELING",
+  "minApiVersion": 1,
+  "maxApiVersion": 1,
+  "permissions": ["MATERIAL_WRITE", "SCENE_CREATE_OBJECT"],
+  "settingsDefaults": { "preset": "royal" },
+  "actions": [
+    { "type": "ADD_MATERIAL", "key": "gold", "name": "Royal Gold", "r": 0.96, "g": 0.78, "b": 0.34, "metallic": 0.98, "roughness": 0.22 },
+    { "type": "ADD_PRIMITIVE", "name": "Arch Left", "primitive": "CYLINDER", "x": -1.5, "y": 1.0, "z": 0.0, "sx": 0.5, "sy": 1.5, "sz": 0.5, "materialKey": "gold" },
+    { "type": "ADD_PRIMITIVE", "name": "Arch Right", "primitive": "CYLINDER", "x": 1.5, "y": 1.0, "z": 0.0, "sx": 0.5, "sy": 1.5, "sz": 0.5, "materialKey": "gold" },
+    { "type": "ADD_PRIMITIVE", "name": "Arch Crown", "primitive": "TORUS", "x": 0.0, "y": 2.4, "z": 0.0, "sx": 1.5, "sy": 1.5, "sz": 0.7, "materialKey": "gold" },
+    { "type": "ADD_LIGHT", "name": "Arch Key", "lightType": "SPOT", "x": 3.5, "y": 4.8, "z": 3.5, "intensity": 2.1, "r": 1.0, "g": 0.95, "b": 0.85 }
+  ]
+}

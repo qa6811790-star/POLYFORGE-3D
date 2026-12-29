@@ -322,6 +322,12 @@ object SceneManager {
           put("alphaMode", m.alphaMode.name)
           put("alphaCutoff", m.alphaCutoff.toDouble())
           put("unlit", m.unlit)
+          put("specular", m.specular.toDouble())
+          put("heightScale", m.heightScale.toDouble())
+          put("heightTextureId", m.heightTextureId ?: JSONObject.NULL)
+          put("aoStrength", m.aoStrength.toDouble())
+          put("aoTextureId", m.aoTextureId ?: JSONObject.NULL)
+          put("category", m.category)
         }
       )
     }
@@ -454,6 +460,9 @@ object SceneManager {
                 put("interp", tr.interpolation.name)
                 put("times", encodeFloatArray(tr.times))
                 put("values", encodeFloatArray(tr.values))
+                put("easing", tr.easing.name)
+                put("tangentIn", tr.tangentIn.toDouble())
+                put("tangentOut", tr.tangentOut.toDouble())
               }
             )
           }
@@ -513,6 +522,12 @@ object SceneManager {
           alphaMode = runCatching { AlphaMode.valueOf(m.optString("alphaMode")) }.getOrDefault(AlphaMode.OPAQUE),
           alphaCutoff = m.optDouble("alphaCutoff", 0.5).toFloat(),
           unlit = m.optBoolean("unlit", false),
+          specular = m.optDouble("specular", 0.5).toFloat(),
+          heightScale = m.optDouble("heightScale", 0.0).toFloat(),
+          heightTextureId = m.optString("heightTextureId").takeIf { it.isNotBlank() && it != "null" },
+          aoStrength = m.optDouble("aoStrength", 1.0).toFloat(),
+          aoTextureId = m.optString("aoTextureId").takeIf { it.isNotBlank() && it != "null" },
+          category = m.optString("category", "Custom").ifBlank { "Custom" },
         )
       }
     }
@@ -651,6 +666,9 @@ object SceneManager {
           interpolation = interp,
           times = decodeFloatArray(jt.getString("times")),
           values = decodeFloatArray(jt.getString("values")),
+          easing = runCatching { EasingType.valueOf(jt.optString("easing", EasingType.AUTO.name)) }.getOrDefault(EasingType.AUTO),
+          tangentIn = jt.optDouble("tangentIn", 0.0).toFloat(),
+          tangentOut = jt.optDouble("tangentOut", 0.0).toFloat(),
         )
       }
       anims.add(

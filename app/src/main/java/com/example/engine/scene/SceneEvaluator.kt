@@ -50,15 +50,31 @@ object SceneEvaluator {
     val i = findSegment(times, timeSec)
     val t0 = times[i]
     val t1 = times[i + 1]
-    val alpha = if (track.interpolation == AnimationInterpolation.STEP || t1 - t0 < 1e-6f) 0f else (timeSec - t0) / (t1 - t0)
+    val dt = (t1 - t0).coerceAtLeast(1e-6f)
+    val rawU = if (track.interpolation == AnimationInterpolation.STEP) 0f else ((timeSec - t0) / dt).coerceIn(0f, 1f)
+    val alpha = applyEasing(rawU, track.interpolation, track.easing)
     val b0 = i * stride + offset
     val b1 = (i + 1) * stride + offset
     if (b1 + 2 >= vals.size) return null
-    return Vec3.lerp(
-      Vec3(vals[b0], vals[b0 + 1], vals[b0 + 2]),
-      Vec3(vals[b1], vals[b1 + 1], vals[b1 + 2]),
-      alpha,
-    )
+    val p0 = Vec3(vals[b0], vals[b0 + 1], vals[b0 + 2])
+    val p1 = Vec3(vals[b1], vals[b1 + 1], vals[b1 + 2])
+    return when (track.interpolation) {
+      AnimationInterpolation.STEP -> p0
+      AnimationInterpolation.CUBICSPLINE -> {
+        val m0b = i * stride + 6
+        val m1b = (i + 1) * stride
+        val m0 = if (m0b + 2 < vals.size) Vec3(vals[m0b], vals[m0b + 1], vals[m0b + 2]) * dt else Vec3.ZERO
+        val m1 = if (m1b + 2 < vals.size) Vec3(vals[m1b], vals[m1b + 1], vals[m1b + 2]) * dt else Vec3.ZERO
+        evalHermiteVec3(p0, m0, p1, m1, alpha)
+      }
+      AnimationInterpolation.BEZIER -> {
+        val slope = p1 - p0
+        val m0 = slope * (1f + track.tangentOut).coerceIn(0f, 2.5f)
+        val m1 = slope * (1f + track.tangentIn).coerceIn(0f, 2.5f)
+        evalHermiteVec3(p0, m0, p1, m1, alpha)
+      }
+      AnimationInterpolation.LINEAR -> Vec3.lerp(p0, p1, alpha)
+    }
   }
 
   fun sampleQuat(track: AnimationTrack, timeSec: Float): Quat? {
@@ -77,13 +93,35 @@ object SceneEvaluator {
     val i = findSegment(times, timeSec)
     val t0 = times[i]
     val t1 = times[i + 1]
-    val alpha = if (track.interpolation == AnimationInterpolation.STEP || t1 - t0 < 1e-6f) 0f else (timeSec - t0) / (t1 - t0)
+    val rawU = if (track.interpolation == AnimationInterpolation.STEP || t1 - t0 < 1e-6f) 0f else ((timeSec - t0) / (t1 - t0)).coerceIn(0f, 1f)
+    val alpha = applyEasing(rawU, track.interpolation, track.easing)
     val b0 = i * stride + offset
     val b1 = (i + 1) * stride + offset
     if (b1 + 3 >= vals.size) return null
     val q0 = Quat(vals[b0], vals[b0 + 1], vals[b0 + 2], vals[b0 + 3]).normalized()
     val q1 = Quat(vals[b1], vals[b1 + 1], vals[b1 + 2], vals[b1 + 3]).normalized()
     return Quat.slerp(q0, q1, alpha)
+  }
+
+  fun applyEasing(u: Float, interpolation: AnimationInterpolation, easing: EasingType): Float {
+    val t = u.coerceIn(0f, 1f)
+    if (interpolation == AnimationInterpolation.STEP) return 0f
+    return when (easing) {
+      EasingType.AUTO -> if (interpolation == AnimationInterpolation.BEZIER) t * t * (3f - 2f * t) else t
+      EasingType.EASE_IN -> t * t
+      EasingType.EASE_OUT -> 1f - (1f - t) * (1f - t)
+      EasingType.EASE_IN_OUT -> if (t < 0.5f) 2f * t * t else 1f - ((-2f * t + 2f).let { it * it }) * 0.5f
+    }
+  }
+
+  private fun evalHermiteVec3(p0: Vec3, m0: Vec3, p1: Vec3, m1: Vec3, t: Float): Vec3 {
+    val t2 = t * t
+    val t3 = t2 * t
+    val h00 = 2f * t3 - 3f * t2 + 1f
+    val h10 = t3 - 2f * t2 + t
+    val h01 = -2f * t3 + 3f * t2
+    val h11 = t3 - t2
+    return p0 * h00 + m0 * h10 + p1 * h01 + m1 * h11
   }
 
   private fun findSegment(times: FloatArray, t: Float): Int {

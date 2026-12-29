@@ -484,6 +484,173 @@ object NodeGraphEngine {
     return graph.copy(nodes = newNodes, connections = newConns) to addedIds
   }
 
+  enum class SocketType {
+    SHADER,
+    COLOR,
+    FLOAT,
+    VECTOR,
+    GEOMETRY,
+  }
+
+  fun socketTypeForName(name: String): SocketType = when (name) {
+    "BSDF", "Surface" -> SocketType.SHADER
+    "Color", "Base Color", "Emission", "A", "B" -> SocketType.COLOR
+    "Val", "Fac", "Dist", "Metallic", "Roughness", "Alpha", "Opacity", "Strength", "Scale", "Height", "Freq", "Out" -> SocketType.FLOAT
+    "Vector", "Normal", "UV", "Object" -> SocketType.VECTOR
+    "Geo" -> SocketType.GEOMETRY
+    else -> SocketType.FLOAT
+  }
+
+  /**
+   * Compatible shader socket pairs (allows scalar<->color implicit conversion matching Blender).
+   */
+  fun areSocketsCompatible(fromSocket: String, toSocket: String, fromType: NodeType? = null, toType: NodeType? = null): Boolean {
+    if (fromType == NodeType.MATH_NODE && fromSocket == "Out") {
+      return toSocket != "Surface" && toSocket != "Geo"
+    }
+    if (toType == NodeType.MATH_NODE && (toSocket == "A" || toSocket == "B")) {
+      val ft = socketTypeForName(fromSocket)
+      return ft == SocketType.FLOAT || ft == SocketType.COLOR
+    }
+    val f = socketTypeForName(fromSocket)
+    val t = socketTypeForName(toSocket)
+    return when {
+      f == t -> true
+      f == SocketType.FLOAT && t == SocketType.COLOR -> true
+      f == SocketType.COLOR && t == SocketType.FLOAT -> true
+      f == SocketType.COLOR && t == SocketType.VECTOR -> true
+      f == SocketType.VECTOR && t == SocketType.COLOR -> true
+      else -> false
+    }
+  }
+
+  /** Returns true if adding edge (fromNodeId -> toNodeId) would introduce a cycle. */
+  fun wouldCreateCycle(graph: NodeGraph, fromNodeId: String, toNodeId: String): Boolean {
+    if (fromNodeId == toNodeId) return true
+    val adjacency = graph.connections.groupBy({ it.fromNodeId }, { it.toNodeId })
+    val visited = mutableSetOf<String>()
+    val stack = ArrayDeque<String>()
+    stack.add(toNodeId)
+    while (stack.isNotEmpty()) {
+      val cur = stack.removeLast()
+      if (cur == fromNodeId) return true
+      if (!visited.add(cur)) continue
+      adjacency[cur]?.forEach { stack.add(it) }
+    }
+    return false
+  }
+
+  /**
+   * Validates socket compatibility & cycle safety before inserting a connection.
+   * Returns (updatedGraph, errorMessageOrNull).
+   */
+  fun connectSockets(
+    graph: NodeGraph,
+    fromNodeId: String,
+    fromSocket: String,
+    toNodeId: String,
+    toSocket: String,
+  ): Pair<NodeGraph, String?> {
+    val fromNode = graph.nodes.firstOrNull { it.id == fromNodeId } ?: return graph to "Source node missing"
+    val toNode = graph.nodes.firstOrNull { it.id == toNodeId } ?: return graph to "Target node missing"
+    if (fromSocket !in fromNode.type.outputs) return graph to "Invalid output socket '$fromSocket'"
+    if (toSocket !in toNode.type.inputs) return graph to "Invalid input socket '$toSocket'"
+    if (wouldCreateCycle(graph, fromNodeId, toNodeId)) return graph to "Connection would create a cycle"
+    if (!areSocketsCompatible(fromSocket, toSocket, fromNode.type, toNode.type)) {
+      return graph to "Incompatible sockets: $fromSocket → $toSocket"
+    }
+    val cleaned = graph.connections.filterNot { it.toNodeId == toNodeId && it.toSocket == toSocket }
+    val next = cleaned + NodeConnection(
+      fromNodeId = fromNodeId,
+      fromSocket = fromSocket,
+      toNodeId = toNodeId,
+      toSocket = toSocket,
+    )
+    return graph.copy(connections = next) to null
+  }
+
+  /** Wraps selected nodes inside a named group frame by setting their groupName and adding a GROUP_FRAME marker. */
+  fun groupNodes(graph: NodeGraph, nodeIds: Set<String>, groupName: String): Pair<NodeGraph, String?> {
+    val cleanIds = nodeIds.filter { id -> graph.nodes.any { it.id == id && it.type != NodeType.GROUP_FRAME } }.toSet()
+    if (cleanIds.isEmpty()) return graph to null
+    val label = groupName.trim().ifBlank { "Group ${graph.nodes.count { it.type == NodeType.GROUP_FRAME } + 1}" }
+    val targets = graph.nodes.filter { it.id in cleanIds }
+    val minX = targets.minOf { it.x } - 22f
+    val minY = targets.minOf { it.y } - 34f
+    val frameId = "node_grp_${UUID.randomUUID().toString().take(8)}"
+    val frame = ShaderNode(
+      id = frameId,
+      type = NodeType.GROUP_FRAME,
+      title = label,
+      x = minX,
+      y = minY,
+      groupName = label,
+    )
+    val updated = graph.nodes.map { n ->
+      if (n.id in cleanIds) n.copy(groupName = label) else n
+    }
+    return graph.copy(nodes = listOf(frame) + updated) to frameId
+  }
+
+  fun ungroupNodes(graph: NodeGraph, groupName: String): NodeGraph {
+    val kept = graph.nodes.filterNot { it.type == NodeType.GROUP_FRAME && (it.groupName == groupName || it.title == groupName) }
+      .map { n -> if (n.groupName == groupName) n.copy(groupName = null) else n }
+    return graph.copy(nodes = kept)
+  }
+
+  /**
+   * Assigns a materialId to specific triangle face indices of a mesh by splitting those faces
+   * into a dedicated MeshPrimitive slot so the live GLES 2.0 viewport renders multi-material faces.
+   */
+  fun splitFacesToMaterial(
+    primitives: List<MeshPrimitive>,
+    selectedFaces: Set<Int>,
+    targetMaterialId: String,
+    primaryMaterialId: String? = null,
+  ): List<MeshPrimitive> {
+    if (primitives.isEmpty() || selectedFaces.isEmpty()) return primitives
+    val out = mutableListOf<MeshPrimitive>()
+    var faceOffset = 0
+    for (prim in primitives) {
+      val triCount = prim.triangleCount
+      val localSelected = ArrayList<Int>()
+      val localRemaining = ArrayList<Int>()
+      for (t in 0 until triCount) {
+        val globalFace = faceOffset + t
+        val i0 = prim.indices[t * 3]
+        val i1 = prim.indices[t * 3 + 1]
+        val i2 = prim.indices[t * 3 + 2]
+        if (globalFace in selectedFaces) {
+          localSelected.add(i0); localSelected.add(i1); localSelected.add(i2)
+        } else {
+          localRemaining.add(i0); localRemaining.add(i1); localRemaining.add(i2)
+        }
+      }
+      faceOffset += triCount
+      if (localSelected.isEmpty()) {
+        out.add(prim)
+      } else if (localRemaining.isEmpty()) {
+        out.add(prim.copy(materialId = targetMaterialId))
+      } else {
+        out.add(
+          prim.copy(
+            id = "prim_${UUID.randomUUID().toString().take(8)}",
+            indices = localRemaining.toIntArray(),
+            materialId = prim.materialId ?: primaryMaterialId,
+          )
+        )
+        out.add(
+          prim.copy(
+            id = "prim_mat_${UUID.randomUUID().toString().take(8)}",
+            indices = localSelected.toIntArray(),
+            materialId = targetMaterialId,
+          )
+        )
+      }
+    }
+    return out
+  }
+
   fun applyGeometryDisplacement(prim: MeshPrimitive, strength: Float, freq: Float): MeshPrimitive {
     if (kotlin.math.abs(strength) < 0.002f) return prim
     val pos = prim.positions.copyOf()
