@@ -77,6 +77,29 @@ jobs:
               -validity 10000
           fi
 
+      - name: Check or configure Google Services JSON
+        id: google_services
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ ! -f app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "decoded=true" >> "$GITHUB_OUTPUT"
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+            echo "Decoded app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
+          else
+            echo "decoded=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f app/google-services.json ]; then
+            if grep -q '"client_type"[[:space:]]*:[[:space:]]*3' app/google-services.json; then
+              echo "app/google-services.json found with Web OAuth client (client_type: 3)."
+            else
+              echo "::warning::app/google-services.json is present but has no client_type 3 Web OAuth client. Google Sign-In will be disabled at runtime."
+            fi
+          else
+            echo "::notice::app/google-services.json not present. Building Debug APK without Firebase Google Sign-In; local 3D modeling remains fully enabled."
+          fi
+
       - name: Build Debug APK
         shell: bash
         run: |
@@ -182,3 +205,9 @@ jobs:
         shell: bash
         run: |
           rm -f "$RUNNER_TEMP/my-upload-key.jks"
+
+      - name: Remove temporary decoded Google Services JSON
+        if: always() && steps.google_services.outputs.decoded == 'true'
+        shell: bash
+        run: |
+          rm -f app/google-services.json
