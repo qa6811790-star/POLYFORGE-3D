@@ -158,27 +158,27 @@ object ModelConversionEngine {
       val cleanPos = FloatArray(vCount * 3) { i ->
         ImportValidationEngine.sanitizeFloat(mesh.positions[i], 0f)
       }
-      val cleanIdxList = ArrayList<Int>(mesh.indices.size)
+      val cleanIdxBuf = ImportValidationEngine.PrimitiveIntBuilder(mesh.indices.size.coerceAtLeast(16))
       var t = 0
       while (t + 2 < mesh.indices.size) {
         val a = mesh.indices[t]
         val b = mesh.indices[t + 1]
         val c = mesh.indices[t + 2]
         if (a in 0 until vCount && b in 0 until vCount && c in 0 until vCount) {
-          cleanIdxList.add(a); cleanIdxList.add(b); cleanIdxList.add(c)
+          cleanIdxBuf.add(a); cleanIdxBuf.add(b); cleanIdxBuf.add(c)
         }
         t += 3
       }
-      if (cleanIdxList.size < 3) {
+      if (cleanIdxBuf.size < 3) {
         warnings.add("Skipped mesh '${mesh.name}' (all triangles had out-of-range indices).")
         continue
       }
-      val triCount = cleanIdxList.size / 3
+      val triCount = cleanIdxBuf.size / 3
       if (totalTris + triCount > options.maxTotalTriangles) {
         warnings.add("Reached total triangle budget (${options.maxTotalTriangles}); remaining meshes skipped.")
         break
       }
-      val cleanIdx = cleanIdxList.toIntArray()
+      val cleanIdx = cleanIdxBuf.toIntArray()
 
       val cleanNorm = if (mesh.normals != null && mesh.normals.size == cleanPos.size) {
         FloatArray(cleanPos.size) { i -> ImportValidationEngine.sanitizeFloat(mesh.normals[i], 0f) }

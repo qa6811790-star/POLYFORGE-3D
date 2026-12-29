@@ -302,10 +302,9 @@ class ViewportRenderer(
       extensions = ext,
     )
 
-    if (shadowFallbackTex != 0) {
-      GLES20.glDeleteTextures(1, intArrayOf(shadowFallbackTex), 0)
-      shadowFallbackTex = 0
-    }
+    // On GL context loss/recreation, handles from the previous context are already invalid;
+    // reset them instead of calling glDelete* on stale IDs that could collide in the new context.
+    shadowFallbackTex = 0
     meshCache.clear()
     textureCache.clear()
     synchronized(edgeCache) { edgeCache.clear() }
@@ -313,6 +312,11 @@ class ViewportRenderer(
     shadowColorTex = 0
     shadowDepthRb = 0
     allocatedShadowSize = 0
+    backdropProgram = 0
+    shadowProgram = 0
+    meshProgram = 0
+    lineProgram = 0
+    particleProgram = 0
     shadowFallbackTex = createWhiteShadowFallbackTex()
 
     programsReady = false

@@ -51,8 +51,11 @@ class MainActivity : ComponentActivity() {
   @Suppress("DEPRECATION")
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
-    val critical = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-      level == android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+    // Android constants: RUNNING_MODERATE=5, RUNNING_LOW=10, RUNNING_CRITICAL=15,
+    // UI_HIDDEN=20, BACKGROUND=40, MODERATE=60, COMPLETE=80.
+    // Treating >= RUNNING_CRITICAL as critical wrongly wiped caches on every app minimize (UI_HIDDEN=20).
+    val critical = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+      level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE
     com.example.engine.device.AdaptivePerformanceEngine.onMemoryPressure(critical)
     com.example.engine.diagnostics.MemoryPressureMonitor.dispatch(critical)
   }

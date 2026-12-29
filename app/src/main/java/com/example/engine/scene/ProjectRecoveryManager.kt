@@ -252,6 +252,7 @@ object ProjectRecoveryManager {
     val wasUnclean = sessionFlagFile(context).exists()
     if (!wasUnclean) return null
     return runCatching {
+      require(auto.length() <= MAX_PROJECT_IMPORT_BYTES) { "Autosave exceeds safety limit" }
       val raw = auto.readText(Charsets.UTF_8)
       val report = validateIntegrity(raw)
       if (!report.valid) return null
@@ -270,6 +271,7 @@ object ProjectRecoveryManager {
   fun restoreAutoSave(context: Context): Result<SceneProjectBundle> = runCatching {
     val auto = autosaveFile(context)
     require(auto.exists()) { "No auto-save snapshot found" }
+    require(auto.length() <= MAX_PROJECT_IMPORT_BYTES) { "Auto-save snapshot exceeds 80 MB safety limit" }
     unwrapBundle(auto.readText(Charsets.UTF_8)).getOrThrow()
   }
 
@@ -280,23 +282,46 @@ object ProjectRecoveryManager {
     }
   }
 
+  private fun readVersionMetadataSafely(file: File): ProjectVersionMeta? = runCatching {
+    val len = file.length()
+    if (len <= 0L) return@runCatching null
+    if (len <= 2L * 1024L * 1024L) {
+      val root = JSONObject(file.readText(Charsets.UTF_8))
+      return@runCatching ProjectVersionMeta(
+        fileName = file.name,
+        projectName = root.optString("projectName", file.nameWithoutExtension),
+        savedAt = root.optLong("savedAt", file.lastModified()),
+        sizeBytes = len,
+        isAutoSave = root.optBoolean("isAutoSave", false),
+        objectCount = root.optInt("objectCount", 0),
+        triangleCount = root.optInt("triangleCount", 0),
+        sha256Short = root.optString("sha256", "").take(8),
+      )
+    }
+    // For large snapshots, scan only the v2 envelope header prefix before "payload" to avoid OOM.
+    val prefix = file.inputStream().use { ins ->
+      val buf = ByteArray(4096)
+      val n = ins.read(buf)
+      if (n <= 0) "" else String(buf, 0, n, Charsets.UTF_8)
+    }
+    val payloadIdx = prefix.indexOf("\"payload\"")
+    val headerJson = if (payloadIdx > 0) prefix.substring(0, payloadIdx).trimEnd().trimEnd(',') + "}" else prefix
+    val root = runCatching { JSONObject(headerJson) }.getOrNull()
+    ProjectVersionMeta(
+      fileName = file.name,
+      projectName = root?.optString("projectName", file.nameWithoutExtension) ?: file.nameWithoutExtension,
+      savedAt = root?.optLong("savedAt", file.lastModified()) ?: file.lastModified(),
+      sizeBytes = len,
+      isAutoSave = root?.optBoolean("isAutoSave", false) ?: file.name.contains("_auto_"),
+      objectCount = root?.optInt("objectCount", 0) ?: 0,
+      triangleCount = root?.optInt("triangleCount", 0) ?: 0,
+      sha256Short = root?.optString("sha256", "")?.take(8) ?: "",
+    )
+  }.getOrNull()
+
   fun listVersions(context: Context): List<ProjectVersionMeta> =
     versionsDir(context).listFiles { f -> f.name.endsWith(".ver.json") }
-      ?.mapNotNull { file ->
-        runCatching {
-          val root = JSONObject(file.readText(Charsets.UTF_8))
-          ProjectVersionMeta(
-            fileName = file.name,
-            projectName = root.optString("projectName", file.nameWithoutExtension),
-            savedAt = root.optLong("savedAt", file.lastModified()),
-            sizeBytes = file.length(),
-            isAutoSave = root.optBoolean("isAutoSave", false),
-            objectCount = root.optInt("objectCount", 0),
-            triangleCount = root.optInt("triangleCount", 0),
-            sha256Short = root.optString("sha256", "").take(8),
-          )
-        }.getOrNull()
-      }
+      ?.mapNotNull { file -> readVersionMetadataSafely(file) }
       ?.sortedByDescending { it.savedAt }
       ?: emptyList()
 
@@ -305,6 +330,7 @@ object ProjectRecoveryManager {
     val target = File(dir, File(fileName).name).canonicalFile
     require(target.path.startsWith(dir.path + File.separator)) { "Invalid version path" }
     require(target.exists()) { "Version snapshot not found" }
+    require(target.length() <= MAX_PROJECT_IMPORT_BYTES) { "Version snapshot exceeds 80 MB safety limit" }
     unwrapBundle(target.readText(Charsets.UTF_8)).getOrThrow()
   }
 
@@ -314,7 +340,14 @@ object ProjectRecoveryManager {
     if (!target.path.startsWith(dir.path + File.separator) || !target.exists()) {
       return IntegrityReport(false, fileName, 0, 0, false, "Version file missing")
     }
-    return validateIntegrity(target.readText(Charsets.UTF_8))
+    if (target.length() > MAX_PROJECT_IMPORT_BYTES) {
+      return IntegrityReport(false, fileName, 0, 0, false, "Version file exceeds 80 MB safety limit")
+    }
+    return try {
+      validateIntegrity(target.readText(Charsets.UTF_8))
+    } catch (_: OutOfMemoryError) {
+      IntegrityReport(false, fileName, 0, 0, false, "Not enough memory to verify this snapshot")
+    }
   }
 
   fun deleteVersion(context: Context, fileName: String): Boolean {
@@ -364,6 +397,9 @@ object ProjectRecoveryManager {
 
   /** Zero-permission SAF project import with size cap & checksum verification */
   fun importProjectFromUri(context: Context, uri: Uri): Result<SceneProjectBundle> = runCatching {
+    val declaredSize = com.example.engine.gltf.GltfLoader.queryFileSize(context, uri)
+    require(declaredSize != 0L) { "Selected project file is empty" }
+    require(declaredSize <= MAX_PROJECT_IMPORT_BYTES) { "Project file exceeds 80 MB safety limit" }
     val input = context.contentResolver.openInputStream(uri) ?: error("Unable to read selected file")
     val bytes = input.use { stream ->
       val out = java.io.ByteArrayOutputStream()
@@ -371,7 +407,8 @@ object ProjectRecoveryManager {
       var total = 0L
       while (true) {
         val read = stream.read(buf)
-        if (read <= 0) break
+        if (read < 0) break
+        if (read == 0) continue
         total += read
         require(total <= MAX_PROJECT_IMPORT_BYTES) { "Project file exceeds 80 MB safety limit" }
         out.write(buf, 0, read)

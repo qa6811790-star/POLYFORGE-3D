@@ -2,14 +2,19 @@ package com.example.engine.universal.importers
 
 import com.example.engine.universal.ImportOptions
 import com.example.engine.universal.ImportValidationEngine
+import com.example.engine.universal.ImportValidationEngine.PrimitiveFloatBuilder
+import com.example.engine.universal.ImportValidationEngine.PrimitiveIntBuilder
 import com.example.engine.universal.IntermediateMesh
 import com.example.engine.universal.IntermediateScene
 import kotlinx.coroutines.CancellationException
+import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Real Binary and ASCII STL importer with strict length validation.
+ * Real Binary and ASCII STL importer with strict length validation and streaming ASCII parsing.
  */
 object StlImporter {
   fun parse(
@@ -33,7 +38,10 @@ object StlImporter {
     options: ImportOptions,
     isCancelled: () -> Boolean,
   ): IntermediateScene {
-    val maxTris = minOf(triCount, options.maxTotalTriangles, options.maxVerticesPerMesh / 3)
+    val maxTris = minOf(triCount, options.maxTotalTriangles, options.maxVerticesPerMesh / 3).coerceAtLeast(0)
+    if (maxTris <= 0) {
+      return IntermediateScene(emptyList(), warnings = listOf("STL file contains no importable triangles within memory limits."))
+    }
     val warnings = mutableListOf<String>()
     if (triCount > maxTris) {
       warnings.add("STL triangle count ($triCount) exceeded mobile limit; imported first $maxTris triangles.")
@@ -71,14 +79,16 @@ object StlImporter {
     options: ImportOptions,
     isCancelled: () -> Boolean,
   ): IntermediateScene {
-    val text = String(bytes, Charsets.UTF_8)
     val meshes = ArrayList<IntermediateMesh>()
-    val pos = ArrayList<Float>()
-    val norm = ArrayList<Float>()
-    val idx = ArrayList<Int>()
+    val pos = PrimitiveFloatBuilder(256)
+    val norm = PrimitiveFloatBuilder(256)
+    val idx = PrimitiveIntBuilder(256)
+    val maxTotalTris = options.maxTotalTriangles.coerceAtLeast(0)
+    var totalTrisAdded = 0
     var curSolid = "STL_Solid"
     var nx = 0f; var ny = 1f; var nz = 0f
-    val triVerts = ArrayList<Float>(9)
+    val triVerts = FloatArray(9)
+    var triVertFloats = 0
     var lineNo = 0
 
     fun flushSolid() {
@@ -95,43 +105,47 @@ object StlImporter {
       pos.clear(); norm.clear(); idx.clear()
     }
 
-    for (raw in text.lineSequence()) {
-      if ((++lineNo and 0x7FF) == 0 && isCancelled()) throw CancellationException("Import cancelled")
-      val line = raw.trim()
-      when {
-        line.startsWith("solid", ignoreCase = true) && !line.startsWith("solid_", ignoreCase = true) -> {
-          flushSolid()
-          curSolid = line.substring(5).trim().ifBlank { "STL_Solid_${meshes.size + 1}" }
-        }
-        line.startsWith("endsolid", ignoreCase = true) -> flushSolid()
-        line.startsWith("facet", ignoreCase = true) -> {
-          val nIdx = line.indexOf("normal", ignoreCase = true)
-          if (nIdx >= 0) {
-            val parts = line.substring(nIdx + 6).trim().split(Regex("\\s+"))
-            if (parts.size >= 3) {
-              nx = ImportValidationEngine.parseFiniteFloat(parts[0], 0f)
-              ny = ImportValidationEngine.parseFiniteFloat(parts[1], 1f)
-              nz = ImportValidationEngine.parseFiniteFloat(parts[2], 0f)
+    BufferedReader(InputStreamReader(ByteArrayInputStream(bytes), Charsets.UTF_8), 32 * 1024).use { reader ->
+      while (true) {
+        val raw = reader.readLine() ?: break
+        if ((++lineNo and 0x3FF) == 0 && isCancelled()) throw CancellationException("Import cancelled")
+        val line = raw.trim()
+        when {
+          line.startsWith("solid", ignoreCase = true) && !line.startsWith("solid_", ignoreCase = true) -> {
+            flushSolid()
+            curSolid = line.substring(5).trim().take(64).ifBlank { "STL_Solid_${meshes.size + 1}" }
+          }
+          line.startsWith("endsolid", ignoreCase = true) -> flushSolid()
+          line.startsWith("facet", ignoreCase = true) -> {
+            val nIdx = line.indexOf("normal", ignoreCase = true)
+            if (nIdx >= 0) {
+              val parts = ImportValidationEngine.splitWhitespace(line.substring(nIdx + 6).trim())
+              if (parts.size >= 3) {
+                nx = ImportValidationEngine.parseFiniteFloat(parts[0], 0f)
+                ny = ImportValidationEngine.parseFiniteFloat(parts[1], 1f)
+                nz = ImportValidationEngine.parseFiniteFloat(parts[2], 0f)
+              }
+            }
+            triVertFloats = 0
+          }
+          line.startsWith("vertex", ignoreCase = true) -> {
+            val parts = ImportValidationEngine.splitWhitespace(line.substring(6).trim())
+            if (parts.size >= 3 && triVertFloats <= 6) {
+              triVerts[triVertFloats++] = ImportValidationEngine.parseFiniteFloat(parts[0])
+              triVerts[triVertFloats++] = ImportValidationEngine.parseFiniteFloat(parts[1])
+              triVerts[triVertFloats++] = ImportValidationEngine.parseFiniteFloat(parts[2])
             }
           }
-          triVerts.clear()
-        }
-        line.startsWith("vertex", ignoreCase = true) -> {
-          val parts = line.substring(6).trim().split(Regex("\\s+"))
-          if (parts.size >= 3 && triVerts.size < 9) {
-            triVerts.add(ImportValidationEngine.parseFiniteFloat(parts[0]))
-            triVerts.add(ImportValidationEngine.parseFiniteFloat(parts[1]))
-            triVerts.add(ImportValidationEngine.parseFiniteFloat(parts[2]))
+          line.startsWith("endfacet", ignoreCase = true) -> {
+            if (triVertFloats == 9 && totalTrisAdded < maxTotalTris && (pos.size / 3) + 3 <= options.maxVerticesPerMesh) {
+              val base = pos.size / 3
+              for (k in 0 until 9) pos.add(triVerts[k])
+              repeat(3) { norm.add(nx); norm.add(ny); norm.add(nz) }
+              idx.add(base); idx.add(base + 1); idx.add(base + 2)
+              totalTrisAdded++
+            }
+            triVertFloats = 0
           }
-        }
-        line.startsWith("endfacet", ignoreCase = true) -> {
-          if (triVerts.size == 9 && (pos.size / 3) + 3 <= options.maxVerticesPerMesh) {
-            val base = pos.size / 3
-            pos.addAll(triVerts)
-            repeat(3) { norm.add(nx); norm.add(ny); norm.add(nz) }
-            idx.add(base); idx.add(base + 1); idx.add(base + 2)
-          }
-          triVerts.clear()
         }
       }
     }

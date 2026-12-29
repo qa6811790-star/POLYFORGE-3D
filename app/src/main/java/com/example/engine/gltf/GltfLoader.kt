@@ -286,6 +286,7 @@ object GltfLoader {
       }
       val finalUri = resolvedUri ?: return null
       val size = queryFileSize(context, finalUri)
+      if (size == 0L || size > maxBytes) return null
       context.contentResolver.openInputStream(finalUri)?.use { stream ->
         readStreamBounded(stream, maxBytes = maxBytes, expectedTotalBytes = size, isCancelled = isCancelled)
       }

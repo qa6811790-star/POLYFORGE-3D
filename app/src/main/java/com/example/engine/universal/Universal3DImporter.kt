@@ -3,6 +3,7 @@ package com.example.engine.universal
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.example.engine.diagnostics.MemoryPressureMonitor
 import com.example.engine.gltf.GltfLoader
 import kotlinx.coroutines.CancellationException
 
@@ -27,7 +28,18 @@ object Universal3DImporter {
       uri.lastPathSegment?.substringAfterLast('/') ?: "model"
     }
 
+    if (!MemoryPressureMonitor.tryAcquireHeavyImport()) {
+      return UniversalImportResult.Error(
+        message = "Another heavy model import is already running. Please wait for it to finish or cancel it first.",
+        fileName = fileName,
+      )
+    }
+
     return try {
+      val effectiveMaxBytes = MemoryPressureMonitor.effectiveImportLimitBytes(context, options.maxImportBytes)
+      val effectiveOptions = if (effectiveMaxBytes < options.maxImportBytes) {
+        options.copy(maxImportBytes = effectiveMaxBytes)
+      } else options
       val declaredSize = GltfLoader.queryFileSize(context, uri)
       if (declaredSize == 0L) {
         return UniversalImportResult.Error(
@@ -36,9 +48,9 @@ object Universal3DImporter {
           fileSizeBytes = 0L,
         )
       }
-      if (declaredSize > options.maxImportBytes) {
+      if (declaredSize > effectiveOptions.maxImportBytes) {
         return UniversalImportResult.Error(
-          message = "\"$fileName\" is ${GltfLoader.formatMb(declaredSize)}, exceeding the ${GltfLoader.formatMb(options.maxImportBytes)} mobile import limit.",
+          message = "\"$fileName\" is ${GltfLoader.formatMb(declaredSize)}, exceeding the ${GltfLoader.formatMb(effectiveOptions.maxImportBytes)} safe memory import limit on this device.",
           fileName = fileName,
           fileSizeBytes = declaredSize,
         )
@@ -54,7 +66,7 @@ object Universal3DImporter {
       val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
         ImportValidationEngine.readStreamBounded(
           stream = stream,
-          maxBytes = options.maxImportBytes,
+          maxBytes = effectiveOptions.maxImportBytes,
           expectedTotalBytes = declaredSize,
           isCancelled = isCancelled,
           onBytesRead = { read, total ->
@@ -75,14 +87,14 @@ object Universal3DImporter {
       val siblingResolver = safDirectoryTreeUri?.let { treeUri ->
         { relativePath: String ->
           if (!GltfLoader.isSafeRelativeUri(relativePath)) null
-          else resolveSafRelativeBytes(context, treeUri, relativePath, options.maxImportBytes, isCancelled)
+          else resolveSafRelativeBytes(context, treeUri, relativePath, effectiveOptions.maxImportBytes, isCancelled)
         }
       }
 
       importFromBytes(
         bytes = bytes,
         fileName = fileName,
-        options = options,
+        options = effectiveOptions,
         externalResourceResolver = siblingResolver,
         isCancelled = isCancelled,
         onProgress = onProgress,
@@ -109,6 +121,8 @@ object Universal3DImporter {
         message = "Import failed for \"$fileName\": ${e.message ?: "Unexpected read error."}",
         fileName = fileName,
       )
+    } finally {
+      MemoryPressureMonitor.releaseHeavyImport()
     }
   }
 
@@ -225,6 +239,7 @@ object Universal3DImporter {
       }
       val finalUri = resolvedUri ?: return null
       val size = GltfLoader.queryFileSize(context, finalUri)
+      if (size == 0L || size > maxBytes) return null
       context.contentResolver.openInputStream(finalUri)?.use { stream ->
         ImportValidationEngine.readStreamBounded(stream, maxBytes = maxBytes, expectedTotalBytes = size, isCancelled = isCancelled)
       }

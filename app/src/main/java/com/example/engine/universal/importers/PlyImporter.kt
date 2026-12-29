@@ -2,9 +2,13 @@ package com.example.engine.universal.importers
 
 import com.example.engine.universal.ImportOptions
 import com.example.engine.universal.ImportValidationEngine
+import com.example.engine.universal.ImportValidationEngine.PrimitiveIntBuilder
 import com.example.engine.universal.IntermediateMesh
 import com.example.engine.universal.IntermediateScene
 import kotlinx.coroutines.CancellationException
+import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -67,7 +71,8 @@ object PlyImporter {
     for (raw in headerText.lineSequence()) {
       val line = raw.trim()
       if (line.isEmpty() || line.startsWith("comment") || line.startsWith("obj_info")) continue
-      val p = line.split(Regex("\\s+"))
+      val p = ImportValidationEngine.splitWhitespace(line)
+      if (p.isEmpty()) continue
       when (p[0]) {
         "format" -> if (p.size >= 2) format = p[1].lowercase()
         "element" -> if (p.size >= 3) {
@@ -92,7 +97,8 @@ object PlyImporter {
     val pos = FloatArray(vCount * 3)
     val norm = FloatArray(vCount * 3)
     val uv = FloatArray(vCount * 2)
-    val idxOut = ArrayList<Int>()
+    val idxOut = PrimitiveIntBuilder(256)
+    val maxIdxCount = options.maxTotalTriangles.coerceAtLeast(0).toLong() * 3L
     var hasNormals = false
     var hasUvs = false
     var hasColors = false
@@ -128,28 +134,37 @@ object PlyImporter {
     }
 
     if (format == "ascii") {
-      val body = String(bytes, headerEndPos, bytes.size - headerEndPos, Charsets.UTF_8)
-      val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.iterator()
-      for (elem in elements) {
-        for (i in 0 until elem.count) {
-          if ((i and 0x1FFF) == 0 && isCancelled()) throw CancellationException("Import cancelled")
-          if (!lines.hasNext()) break
-          val toks = lines.next().split(Regex("\\s+"))
-          if (elem.name == "vertex" && i < vCount) {
-            for ((pi, prop) in elem.props.withIndex()) {
-              if (pi >= toks.size) break
-              val v = toks[pi].toDoubleOrNull() ?: 0.0
-              assignVertProp(i, prop.name, v, prop.type)
-            }
-          } else if (elem.name == "face" && toks.isNotEmpty()) {
-            val n = toks[0].toIntOrNull()?.coerceIn(0, 64) ?: 0
-            if (n >= 3 && toks.size >= n + 1 && idxOut.size < options.maxTotalTriangles * 3) {
-              val v0 = toks[1].toIntOrNull() ?: -1
-              for (k in 1 until n - 1) {
-                val v1 = toks[k + 1].toIntOrNull() ?: -1
-                val v2 = toks[k + 2].toIntOrNull() ?: -1
-                if (v0 in 0 until vCount && v1 in 0 until vCount && v2 in 0 until vCount) {
-                  idxOut.add(v0); idxOut.add(v1); idxOut.add(v2)
+      BufferedReader(InputStreamReader(ByteArrayInputStream(bytes, headerEndPos, bytes.size - headerEndPos), Charsets.UTF_8), 32 * 1024).use { reader ->
+        fun nextNonEmptyLine(): String? {
+          while (true) {
+            val l = reader.readLine() ?: return null
+            val t = l.trim()
+            if (t.isNotEmpty()) return t
+          }
+        }
+        for (elem in elements) {
+          for (i in 0 until elem.count) {
+            if ((i and 0x1FFF) == 0 && isCancelled()) throw CancellationException("Import cancelled")
+            val line = nextNonEmptyLine() ?: break
+            val toks = ImportValidationEngine.splitWhitespace(line)
+            if (toks.isEmpty()) continue
+            if (elem.name == "vertex" && i < vCount) {
+              for ((pi, prop) in elem.props.withIndex()) {
+                if (pi >= toks.size) break
+                val v = toks[pi].toDoubleOrNull()?.takeIf { it.isFinite() } ?: 0.0
+                assignVertProp(i, prop.name, v, prop.type)
+              }
+            } else if (elem.name == "face") {
+              val n = toks[0].toIntOrNull()?.coerceIn(0, 64) ?: 0
+              if (n >= 3 && toks.size >= n + 1 && idxOut.size.toLong() < maxIdxCount) {
+                val v0 = toks[1].toIntOrNull() ?: -1
+                for (k in 1 until n - 1) {
+                  if (idxOut.size.toLong() + 3L > maxIdxCount) break
+                  val v1 = toks[k + 1].toIntOrNull() ?: -1
+                  val v2 = toks[k + 2].toIntOrNull() ?: -1
+                  if (v0 in 0 until vCount && v1 in 0 until vCount && v2 in 0 until vCount) {
+                    idxOut.add(v0); idxOut.add(v1); idxOut.add(v2)
+                  }
                 }
               }
             }
@@ -164,32 +179,43 @@ object PlyImporter {
           if ((i and 0x1FFF) == 0 && isCancelled()) throw CancellationException("Import cancelled")
           if (elem.name == "vertex") {
             for (prop in elem.props) {
+              val sz = typeSize(prop.type)
+              if (sz <= 0) break
               if (prop.isList) {
-                if (buf.remaining() < typeSize(prop.listCountType)) break
+                val cntSz = typeSize(prop.listCountType)
+                if (cntSz <= 0 || buf.remaining() < cntSz) break
                 val cnt = readBinaryScalar(buf, prop.listCountType).toInt().coerceIn(0, 4096)
-                val skipBytes = cnt * typeSize(prop.type)
-                if (skipBytes <= buf.remaining()) buf.position(buf.position() + skipBytes) else break
+                val skipBytes = cnt.toLong() * sz.toLong()
+                if (skipBytes <= buf.remaining().toLong()) buf.position(buf.position() + skipBytes.toInt()) else break
               } else {
-                if (buf.remaining() < typeSize(prop.type)) break
+                if (buf.remaining() < sz) break
                 val v = readBinaryScalar(buf, prop.type)
-                if (i < vCount) assignVertProp(i, prop.name, v, prop.type)
+                if (i < vCount && v.isFinite()) assignVertProp(i, prop.name, v, prop.type)
               }
             }
           } else if (elem.name == "face") {
             for (prop in elem.props) {
+              val sz = typeSize(prop.type)
+              if (sz <= 0) break
               if (prop.isList) {
-                if (buf.remaining() < typeSize(prop.listCountType)) break
+                val cntSz = typeSize(prop.listCountType)
+                if (cntSz <= 0 || buf.remaining() < cntSz) break
                 val cnt = readBinaryScalar(buf, prop.listCountType).toInt().coerceIn(0, 256)
                 val isFaceIndices = prop.name == "vertex_indices" || prop.name == "vertex_index"
                 val face = if (isFaceIndices) IntArray(cnt) else null
+                var complete = true
                 for (k in 0 until cnt) {
-                  if (buf.remaining() < typeSize(prop.type)) break
+                  if (buf.remaining() < sz) {
+                    complete = false
+                    break
+                  }
                   val v = readBinaryScalar(buf, prop.type).toInt()
                   if (face != null) face[k] = v
                 }
-                if (face != null && cnt >= 3 && idxOut.size < options.maxTotalTriangles * 3) {
+                if (complete && face != null && cnt >= 3 && idxOut.size.toLong() < maxIdxCount) {
                   val v0 = face[0]
                   for (k in 1 until cnt - 1) {
+                    if (idxOut.size.toLong() + 3L > maxIdxCount) break
                     val v1 = face[k]
                     val v2 = face[k + 1]
                     if (v0 in 0 until vCount && v1 in 0 until vCount && v2 in 0 until vCount) {
@@ -198,19 +224,20 @@ object PlyImporter {
                   }
                 }
               } else {
-                val sz = typeSize(prop.type)
                 if (sz <= buf.remaining()) buf.position(buf.position() + sz) else break
               }
             }
           } else {
             for (prop in elem.props) {
+              val sz = typeSize(prop.type)
+              if (sz <= 0) break
               if (prop.isList) {
-                if (buf.remaining() < typeSize(prop.listCountType)) break
+                val cntSz = typeSize(prop.listCountType)
+                if (cntSz <= 0 || buf.remaining() < cntSz) break
                 val cnt = readBinaryScalar(buf, prop.listCountType).toInt().coerceIn(0, 4096)
-                val skip = cnt * typeSize(prop.type)
-                if (skip <= buf.remaining()) buf.position(buf.position() + skip) else break
+                val skip = cnt.toLong() * sz.toLong()
+                if (skip <= buf.remaining().toLong()) buf.position(buf.position() + skip.toInt()) else break
               } else {
-                val sz = typeSize(prop.type)
                 if (sz <= buf.remaining()) buf.position(buf.position() + sz) else break
               }
             }

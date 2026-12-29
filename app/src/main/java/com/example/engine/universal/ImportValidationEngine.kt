@@ -62,21 +62,48 @@ object ImportValidationEngine {
     token.toFloatOrNull()?.takeIf { it.isFinite() } ?: fallback
 
   fun parseFloatList(raw: String, maxCount: Int = 6_000_000): FloatArray {
-    val tokens = tokenizeWhitespace(raw)
-    val count = minOf(tokens.size, maxCount)
-    val out = FloatArray(count)
-    for (i in 0 until count) {
-      out[i] = parseFiniteFloat(tokens[i])
+    if (maxCount <= 0 || raw.isEmpty()) return FloatArray(0)
+    val builder = PrimitiveFloatBuilder(minOf(maxCount, maxOf(16, raw.length / 8)))
+    var i = 0
+    val n = raw.length
+    while (i < n && builder.size < maxCount) {
+      while (i < n && (raw[i].isWhitespace() || raw[i] == ',')) i++
+      val start = i
+      while (i < n && !raw[i].isWhitespace() && raw[i] != ',') i++
+      if (i > start) {
+        builder.add(parseFiniteFloat(raw.substring(start, i)))
+      }
     }
-    return out
+    return builder.toFloatArray()
   }
 
   fun parseIntList(raw: String, maxCount: Int = 6_000_000): IntArray {
-    val tokens = tokenizeWhitespace(raw)
-    val count = minOf(tokens.size, maxCount)
-    val out = IntArray(count)
-    for (i in 0 until count) {
-      out[i] = tokens[i].toIntOrNull() ?: 0
+    if (maxCount <= 0 || raw.isEmpty()) return IntArray(0)
+    val builder = PrimitiveIntBuilder(minOf(maxCount, maxOf(16, raw.length / 4)))
+    var i = 0
+    val n = raw.length
+    while (i < n && builder.size < maxCount) {
+      while (i < n && (raw[i].isWhitespace() || raw[i] == ',')) i++
+      val start = i
+      while (i < n && !raw[i].isWhitespace() && raw[i] != ',') i++
+      if (i > start) {
+        builder.add(raw.substring(start, i).toIntOrNull() ?: 0)
+      }
+    }
+    return builder.toIntArray()
+  }
+
+  /** Fast, allocation-friendly whitespace tokenizer (never compiles a Regex per line). */
+  fun splitWhitespace(raw: String): List<String> {
+    if (raw.isEmpty()) return emptyList()
+    val out = ArrayList<String>(8)
+    var i = 0
+    val n = raw.length
+    while (i < n) {
+      while (i < n && raw[i].isWhitespace()) i++
+      val start = i
+      while (i < n && !raw[i].isWhitespace()) i++
+      if (i > start) out.add(raw.substring(start, i))
     }
     return out
   }
@@ -92,6 +119,58 @@ object ImportValidationEngine {
       if (i > start) out.add(raw.substring(start, i))
     }
     return out
+  }
+
+  /** Compact primitive float accumulator avoiding boxed ArrayList<Float> overhead (5x–6x less RAM). */
+  class PrimitiveFloatBuilder(initialCapacity: Int = 256) {
+    private var data = FloatArray(initialCapacity.coerceAtLeast(16))
+    var size: Int = 0
+      private set
+
+    fun add(v: Float) {
+      ensureCapacity(size + 1)
+      data[size++] = v
+    }
+
+    fun get(index: Int): Float = data[index]
+
+    fun clear() {
+      size = 0
+    }
+
+    private fun ensureCapacity(minCap: Int) {
+      if (minCap <= data.size) return
+      val grown = maxOf(minCap, data.size + (data.size ushr 1).coerceAtLeast(16))
+      data = data.copyOf(grown)
+    }
+
+    fun toFloatArray(): FloatArray = data.copyOf(size)
+  }
+
+  /** Compact primitive int accumulator avoiding boxed ArrayList<Int> overhead. */
+  class PrimitiveIntBuilder(initialCapacity: Int = 256) {
+    private var data = IntArray(initialCapacity.coerceAtLeast(16))
+    var size: Int = 0
+      private set
+
+    fun add(v: Int) {
+      ensureCapacity(size + 1)
+      data[size++] = v
+    }
+
+    fun get(index: Int): Int = data[index]
+
+    fun clear() {
+      size = 0
+    }
+
+    private fun ensureCapacity(minCap: Int) {
+      if (minCap <= data.size) return
+      val grown = maxOf(minCap, data.size + (data.size ushr 1).coerceAtLeast(16))
+      data = data.copyOf(grown)
+    }
+
+    fun toIntArray(): IntArray = data.copyOf(size)
   }
 
   fun computeSmoothNormals(positions: FloatArray, indices: IntArray): FloatArray {
@@ -144,12 +223,26 @@ object ImportValidationEngine {
     if (positions.size < 9 || positions.size % 3 != 0) return false
     val vCount = positions.size / 3
     if (vCount > options.maxVerticesPerMesh) return false
-    if (indices.size < 3) return false
+    if (indices.size < 3 || indices.size % 3 != 0) return false
+    if (indices.size / 3 > options.maxTotalTriangles) return false
+    for (p in positions) {
+      if (!p.isFinite()) return false
+    }
     for (idx in indices) {
       if (idx < 0 || idx >= vCount) return false
     }
-    if (normals != null && normals.size != positions.size) return false
-    if (uvs != null && uvs.size != vCount * 2) return false
+    if (normals != null) {
+      if (normals.size != positions.size) return false
+      for (n in normals) {
+        if (!n.isFinite()) return false
+      }
+    }
+    if (uvs != null) {
+      if (uvs.size.toLong() != vCount.toLong() * 2L) return false
+      for (u in uvs) {
+        if (!u.isFinite()) return false
+      }
+    }
     return true
   }
 
