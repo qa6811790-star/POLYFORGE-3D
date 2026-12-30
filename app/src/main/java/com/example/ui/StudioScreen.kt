@@ -918,6 +918,7 @@ fun StudioScreen(
       onDisconnectPowerEngine = { viewModel.disconnectPowerEngine() },
       onRefreshPowerEngineTelemetry = { viewModel.refreshPowerEngineTelemetry() },
       onRequestPowerEngineProfile = { viewModel.requestPowerEngineProfile(it) },
+      onOpenNexoraConnect = { viewModel.openNexoraConnectSheet(context) },
     )
   }
 

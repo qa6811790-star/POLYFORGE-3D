@@ -124,4 +124,17 @@
     <string name="power_engine_awaiting_config">Endpoint Not Configured</string>
     <string name="power_engine_security_note">Uses explicit Bound Service IPC with package and SHA-256 signing certificate verification. No root access or unrestricted hardware control is requested. Metrics depend on standard Android-permitted data exposed by the companion app. If not installed, POLYFORGE runs normally.</string>
     <string name="action_refresh">Refresh</string>
+
+    <string name="nexora_connect_title">NEXORA @CONNECT</string>
+    <string name="nexora_connect_subtitle">Connect POLYFORGE with AI applications.</string>
+    <string name="nexora_connect_section">AI App Connectivity</string>
+    <string name="nexora_copy_code">Copy Code</string>
+    <string name="nexora_copy_pairing_uri">Copy Pairing URI</string>
+    <string name="nexora_regenerate_qr">Regenerate QR</string>
+    <string name="nexora_code_public_notice">Public ecosystem identifier for discovery (for example, @AQZ2AQR5R-POLYFORGE in CHAT LUFASH). Never used as an authentication secret.</string>
+    <string name="nexora_disconnect_app">Disconnect</string>
+    <string name="nexora_revoke_app">Revoke</string>
+    <string name="nexora_clear_logs">Clear Logs</string>
+    <string name="nexora_approve">Approve</string>
+    <string name="nexora_deny">Deny</string>
 </resources>

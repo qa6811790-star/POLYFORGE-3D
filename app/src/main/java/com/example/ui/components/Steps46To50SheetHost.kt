@@ -2,12 +2,13 @@ package com.example.ui.components
 
 import android.content.Context
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import com.example.engine.scene.ObjectType
 import com.example.ui.viewmodel.StudioUiState
 import com.example.ui.viewmodel.StudioViewModel
 
 /**
- * Modular host for Steps 46–50 bottom sheets to keep StudioScreen bytecode well under the 64 KB JVM method limit.
+ * Modular host for Steps 46–50 bottom sheets and NEXORA @CONNECT to keep StudioScreen bytecode well under the 64 KB JVM method limit.
  */
 @Composable
 fun Steps46To50SheetHost(
@@ -15,6 +16,10 @@ fun Steps46To50SheetHost(
   viewModel: StudioViewModel,
   context: Context,
 ) {
+  LaunchedEffect(context) {
+    viewModel.attachNexoraBridge(context)
+  }
+
   // Step 46: VFX Studio Sheet
   if (state.showVfxStudioSheet) {
     VfxStudioSheet(
@@ -128,6 +133,13 @@ fun Steps46To50SheetHost(
       onResolveConflictKeepLocal = { viewModel.resolveCloudConflictKeepLocal(context) },
       onResolveConflictAcceptRemote = { viewModel.resolveCloudConflictAcceptRemote() },
       onResolveConflictSaveCopy = { viewModel.resolveCloudConflictSaveCopy(context) },
+    )
+  }
+
+  // NEXORA @CONNECT: Local AI App Connectivity Sheet
+  if (state.showNexoraConnectSheet) {
+    NexoraConnectSheet(
+      onDismiss = { viewModel.closeNexoraConnectSheet() },
     )
   }
 }

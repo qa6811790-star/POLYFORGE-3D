@@ -198,6 +198,7 @@ fun StudioSettingsSheet(
   onDisconnectPowerEngine: () -> Unit = {},
   onRefreshPowerEngineTelemetry: () -> Unit = {},
   onRequestPowerEngineProfile: (String) -> Unit = {},
+  onOpenNexoraConnect: () -> Unit = {},
 ) {
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -433,6 +434,10 @@ fun StudioSettingsSheet(
           }
         }
       }
+
+      NexoraConnectSettingsSection(
+        onOpen = onOpenNexoraConnect,
+      )
 
       PowerEngineSettingsSection(
         snapshot = powerEngineSnapshot,

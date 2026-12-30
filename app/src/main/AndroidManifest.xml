@@ -45,6 +45,25 @@
             </intent-filter>
         </activity>
 
+        <!--
+            NEXORA @CONNECT Local AI App Connectivity Bound Service.
+            Must be exported so authorized companion Android AI apps (e.g. CHAT LUFASH)
+            on the same device can bind locally without internet or cloud servers.
+            All IPC methods enforce runtime UID-to-package validation, SHA-256 signing
+            certificate pinning, short-lived QR pairing token + challenge-response
+            handshake, session expiry, least-privilege scopes, and explicit user approval
+            for destructive operations. The public code AQZ2AQR5R-POLYFORGE is never
+            treated as an authentication secret.
+        -->
+        <service
+            android:name=".engine.nexora.NexoraConnectService"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.nexora.connect.action.BIND_POLYFORGE" />
+            </intent-filter>
+        </service>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

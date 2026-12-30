@@ -388,6 +388,8 @@ data class StudioUiState(
   val cloudConflict: com.example.engine.cloud.CloudConflict? = null,
   val autoCloudSync: Boolean = false,
   val cloudStatusMessage: String? = null,
+  // NEXORA @CONNECT: Local Android AI App Connectivity
+  val showNexoraConnectSheet: Boolean = false,
 ) {
   val activeWorkspaceConfig: com.example.engine.workspace.WorkspaceLayoutConfig
     get() = workspaceConfigs[activeWorkspace] ?: com.example.engine.workspace.WorkspaceManager.defaultConfig(activeWorkspace)
@@ -6815,7 +6817,64 @@ class StudioViewModel : ViewModel() {
 
   private fun pushUndo() = pushUndoSnapshot(_uiState.value.sceneData)
 
+  // ==================== NEXORA @CONNECT ====================
+
+  private var nexoraBridge: StudioNexoraBridge? = null
+
+  fun attachNexoraBridge(context: Context) {
+    val appCtx = context.applicationContext
+    com.example.engine.nexora.NexoraConnectRuntime.initialize(appCtx)
+    if (nexoraBridge == null) {
+      val bridge = StudioNexoraBridge(this, appCtx)
+      nexoraBridge = bridge
+      com.example.engine.nexora.NexoraConnectRuntime.attachEngineBridge(bridge)
+    }
+  }
+
+  fun openNexoraConnectSheet(context: Context) {
+    attachNexoraBridge(context)
+    com.example.engine.nexora.NexoraConnectRuntime.currentPairingTokenOrRefresh()
+    _uiState.update { it.copy(showSettingsSheet = false, showNexoraConnectSheet = true) }
+  }
+
+  fun closeNexoraConnectSheet() {
+    _uiState.update { it.copy(showNexoraConnectSheet = false) }
+  }
+
+  internal fun replaceObjectPrimitivesFromNexora(
+    objectId: String,
+    primitives: List<MeshPrimitive>,
+    status: String,
+  ): SceneObject? {
+    val cur = _uiState.value.sceneData
+    val existing = cur.findObject(objectId) ?: return null
+    pushUndoSnapshot(cur)
+    val updated = existing.copy(primitives = primitives)
+    _uiState.update { st ->
+      st.copy(
+        sceneData = st.sceneData.copy(objects = st.sceneData.objects.map { if (it.id == objectId) updated else it }),
+        hasUnsavedChanges = true,
+      )
+    }
+    showStatus(status)
+    return updated
+  }
+
+  internal fun addOrUpdateMaterialFromNexora(material: MaterialData) {
+    val cur = _uiState.value.sceneData
+    pushUndoSnapshot(cur)
+    _uiState.update {
+      it.copy(
+        sceneData = cur.copy(materials = cur.materials + (material.id to material)),
+        activeMaterialId = material.id,
+        hasUnsavedChanges = true,
+      )
+    }
+  }
+
   override fun onCleared() {
+    nexoraBridge?.let { com.example.engine.nexora.NexoraConnectRuntime.detachEngineBridge(it) }
+    nexoraBridge = null
     autoSaveJob?.cancel()
     playbackJob?.cancel()
     statusJob?.cancel()
